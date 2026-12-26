@@ -282,11 +282,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    # The int8 matrix kernel's rows per workgroup. In CU mode the 64-row tile
-    # with its staging options is faster, else the 128-row tile (Python
-    # prefill on an RX 7900 XTX, 64 against 128 rows: 879 against 1,308
-    # tokens/s on Mesa 25.2.8, 1,181 against 1,167 on 25.3.0, 1,192 against
-    # 1,171 on 26.2.4).
+    # The int8 matrix kernel's output rows per workgroup (and token panel
+    # width). In CU mode the 64-token, 4-wave tiles (64 rows, and 128 rows for
+    # SwiGLU so both emit 64 output rows) are faster, else the 128-row,
+    # 128-token, 8-wave tiles.
     def self.matrix_rows = @matrix_rows ||= cu_mode? ? 64 : 128
 
     # Whether prompt batches of more than 16 tokens build their sliding-window
@@ -324,8 +323,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         args[0] = expanded_codes(args[1], args[3])
       end
       tile = shader == 'muse_matrix_int8_64' ? 64 : 128
+      panel = shader == 'muse_matrix_int8_64' ? 64 : 128
       if second.zero?
-        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/128]
+        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/panel]
         @expanded_until = @prompt_dispatches.size
         return
       end
@@ -338,7 +338,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/(tile/2), @batch/128]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/panel]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
@@ -347,7 +347,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [[gate, args[4]], [up, args[5]]].each do |out, weight|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/128]
+        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/panel]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)

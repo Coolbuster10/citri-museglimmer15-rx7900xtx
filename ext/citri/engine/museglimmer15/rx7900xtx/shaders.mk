@@ -61,12 +61,12 @@ build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.
 build/muse_matrix_swiglu.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
 
-# The 64-row tile for RADV from Mesa 25.3 (MuseGlimmer.matrix_rows).
+# The 64-token, 4-wave tiles for RADV from Mesa 25.3 (MuseGlimmer.matrix_rows).
 build/muse_matrix_int8_64.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
-	glslc --target-env=vulkan1.3 -DROWS=64 -DFETCHOPT -DFETCHFIRST -DBANKSWIZ -O $< -o $@
+	glslc --target-env=vulkan1.3 -DROWS=64 -DTOKENS=64 -DTHREADS=128 -DFETCHOPT -O $< -o $@
 
 build/muse_matrix_swiglu_64.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
-	glslc --target-env=vulkan1.3 -DSWIGLU -DROWS=64 -DFETCHOPT -DFETCHFIRST -DBANKSWIZ -O $< -o $@
+	glslc --target-env=vulkan1.3 -DSWIGLU -DROWS=128 -DTOKENS=64 -DTHREADS=128 -DFETCHOPT -O $< -o $@
 
 build/muse_move_rows.spv: shaders/muse_move_rows.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
