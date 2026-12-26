@@ -218,7 +218,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     finish = lambda do
       if call_bytes
         body = call_bytes.force_encoding('UTF-8').scrub
-        if (call = conversation.parse_call(body))
+        if (call = conversation.parse_call(body, call_recipient))
           body = ''
           found = [call]
         elsif @tolerant_tool_calls
