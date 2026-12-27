@@ -155,7 +155,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       n = @output_size
       pairs = 0
       loop do
-        groups = (n+255)/256
+        groups = (n+1023)/1024
         dest = alloc(groups*@candidates*2)
         record(0, groups, 32, @output, dest, n, @candidates, pairs)
         @output = dest
