@@ -328,22 +328,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Prompt batches of the full width, the last one padded by repeating
     # its last position, which writes no K/V. With tails: true, a remainder
-    # shorter than TAIL_BATCH runs as verification-width rows (8 at a time,
-    # then the rest) instead of a padded batch. Yields each run's position
-    # and token count before the next run replaces its features.
+    # shorter than TAIL_BATCH runs as verification-width rows (widest at a
+    # time, then the rest, padding nine to fifteen rows to sixteen) instead
+    # of a padded batch. Yields each run's position and token count before
+    # the next run replaces its features.
     TAIL_BATCH = 64
     def prefill(ids, tails: false)
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+      short = widest
       offset = 0
       while offset < ids.size
         rest = ids.size-offset
         batched = !tails || rest >= TAIL_BATCH
-        n = [rest, batched ? @batch : 8].min
+        n = [rest, batched ? @batch : short].min
         slice = ids.slice(offset, n)
         if batched
           forward(slice, 1, false, pad: @batch)
         else
-          forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
+          width = n > 8 ? 16 : n
+          forward(slice, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), false, pad: width)
         end
         @tokens&.concat(slice)
         @history = (@history + plain(slice)).last(Sampling::HISTORY) if @history
