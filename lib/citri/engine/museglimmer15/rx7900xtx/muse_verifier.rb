@@ -52,16 +52,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super.tap { |route| @tiled = true if @batch == 16 && route == :tile }
     end
 
-    # Up to eight token rows, the attention gate's projection runs beside
-    # attention instead of with Q, K and V: only the merge after attention
-    # reads the gate. Sixteen rows gain from it only over full caches.
+    # In verification windows (up to sixteen token rows), the attention gate's
+    # projection runs beside attention instead of with Q, K and V: only the
+    # merge after attention reads the gate.
     # It precedes attention here, without a barrier, so that placement keeps
     # the operands of both apart; schedule_prompt_attention swaps the two.
     def prompt_operations
       @gates_beside_attention = {}
       return super unless @batch.between?(2, 16)
       ops = super.dup
-      ops.select { |kernel, _, args| kernel == 1 && (@batch <= 8 || args[10].zero?) }.each do |attention|
+      ops.select { |kernel, _, _| kernel == 1 }.each do |attention|
         at = ops.index { |op| op.equal?(attention) }
         gate = ops[at+1][2][2]
         from = ops[0...at].rindex { |kernel, _, args| kernel.is_a?(Integer) && kernel >= KERNELS.size && args[2] == gate }

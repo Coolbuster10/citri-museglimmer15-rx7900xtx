@@ -33,20 +33,6 @@ void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
     uint chunks=p.cols/CHUNK, row0=gl_WorkGroupID.x*16;
 
-    for(uint i=tid;i<256;i+=32*KSPLIT) layout_probe[i]=float16_t(i);
-    barrier();
-    bool expected;
-    {
-        MAT(float16_t,gl_MatrixUseAccumulator) index;
-        MAT(float16_t,gl_MatrixUseB) bindex;
-        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(bindex,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
-        bool ok=index.length()==8 && bindex.length()==16;
-        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
-        for(uint e=0;e<16 && ok;e++) ok=uint(bindex[e])==e*16+lane%16;
-        expected=subgroupAll(ok);
-    }
-
     // B element e of lane l is column (token) l%16, row (input) e: lane l
     // reads sixteen consecutive activations of token l%16.
     uint token=lane%16, x_row=p.x+token*p.cols;
@@ -69,10 +55,21 @@ void main() {
         }
     }
 
-    barrier();
+    for(uint i=tid;i<256;i+=32*KSPLIT) layout_probe[i]=float16_t(i);
     [[unroll]] for(uint i=0;i<8;i++) reduced[wave*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[i]);
     barrier();
     if(wave!=0) return;
+    bool expected;
+    {
+        MAT(float16_t,gl_MatrixUseAccumulator) index;
+        MAT(float16_t,gl_MatrixUseB) bindex;
+        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bindex,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8 && bindex.length()==16;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
+        for(uint e=0;e<16 && ok;e++) ok=uint(bindex[e])==e*16+lane%16;
+        expected=subgroupAll(ok);
+    }
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
     [[unroll]] for(uint i=0;i<8;i++) {
         uint r=2*i+lane/16, row=row0+r;
