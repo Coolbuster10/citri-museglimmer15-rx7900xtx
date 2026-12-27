@@ -3,6 +3,7 @@
 void main() {
 #ifdef PROMPT
     token = gl_WorkGroupID.y;
+#ifndef MUSE
     if (schedule.serial_tokens > 0) {
         for (token = 0; token < schedule.serial_tokens; ++token) {
 #ifdef STRIDED
@@ -17,6 +18,7 @@ void main() {
         }
         return;
     }
+#endif
 #ifdef STRIDED
     select_token();
 #endif

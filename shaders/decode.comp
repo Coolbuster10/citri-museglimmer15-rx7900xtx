@@ -279,6 +279,9 @@ void attention_long() {
     uint base=p.a+head*p.f*stride;
     float mx=-1.0/0.0;
     for(uint i=lane;i<count;i+=64) mx=max(mx,readf(base+i*stride+dim));
+#ifdef MUSE
+    mx=subgroupMax(mx);
+#else
     scratch[lane]=mx;
     barrier();
     for(uint step=32;step>0;step/=2) {
@@ -287,6 +290,7 @@ void attention_long() {
     }
     mx=scratch[0];
     barrier();
+#endif
     float acc=0, denom=0;
     for(uint i=part;i<count;i+=4) {
         uint at=base+i*stride;
@@ -294,12 +298,20 @@ void attention_long() {
         acc+=factor*readf(at+channel);
         denom+=factor*readf(at+dim+1);
     }
+#ifdef MUSE
+    float acc16=subgroupShuffleXor(acc,16), acc32=subgroupShuffleXor(acc,32), acc48=subgroupShuffleXor(acc,48);
+    float den16=subgroupShuffleXor(denom,16), den32=subgroupShuffleXor(denom,32), den48=subgroupShuffleXor(denom,48);
+    if(lane<16) {
+        acc=acc+acc16+acc32+acc48;
+        denom=denom+den16+den32+den48;
+#else
     scratch[lane]=acc;
     if(lane%16==0) denominators[part]=denom;
     barrier();
     if(lane<16) {
         acc=scratch[lane]+scratch[16+lane]+scratch[32+lane]+scratch[48+lane];
         denom=denominators[0]+denominators[1]+denominators[2]+denominators[3];
+#endif
         if(OPCODE==15) {
             uint dst=p.c+(head*p.i+p.j)*stride;
             put(dst+channel,acc);
@@ -416,6 +428,9 @@ void block_convolution() {
     put(p.d+idx,v);
 }
 float max64(float x) {
+#ifdef MUSE
+    return subgroupMax(x);
+#else
     scratch[lane]=x;
     barrier();
     for(uint s=32;s>0;s/=2) {
@@ -425,6 +440,7 @@ float max64(float x) {
     float peak=scratch[0];
     barrier();
     return peak;
+#endif
 }
 // Round to FP16 precision with ties to even (packHalf2x16 may round otherwise).
 float half_rtne(float v) {
