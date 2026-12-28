@@ -1,14 +1,8 @@
 #ifndef SUM64_TYPE
 #define SUM64_TYPE float
 #endif
+// The sum over the workgroup, which is one wave64: every lane gets it.
 SUM64_TYPE sum64(SUM64_TYPE x) {
-    scratch[lane] = x;
-    barrier();
-    for (uint s=32; s>0; s/=2) {
-        if (lane<s) scratch[lane] += scratch[lane+s];
-        barrier();
-    }
-    SUM64_TYPE total = scratch[0];
-    barrier();
-    return total;
+    [[unroll]] for (uint s=32; s>0; s/=2) x += subgroupShuffleXor(x, s);
+    return x;
 }
