@@ -184,7 +184,7 @@ module Citri
 
         def meta(key) = @model.metadata.fetch("nemochonk.#{key}")
         def bits(x) = [x].pack('e').unpack1('L<')
-        def batch? = @kind == :batch
+        def batch? = @kind == :batch && @tokens > 1 # the head reads one row, also after a batch
         def check? = @kind == :check
 
         def reserve(words)
