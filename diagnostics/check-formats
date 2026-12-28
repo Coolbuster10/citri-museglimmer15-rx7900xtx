@@ -1,8 +1,8 @@
 #!/usr/bin/env ruby
 # Check the projection kernels against ggml's dequantization, for one matrix of
 # each quantized type in MODEL (and one gate and up pair of two types, if any):
-# 128 rows by 16 random activation rows, for tile_matvec, tile_prompt and
-# muse_verify_rows2 to 16. Prints each kernel's largest error, relative to the
+# 128 rows by 16 random activation rows, for tile_matvec, tile_prompt,
+# muse_verify_rows2 to 16 and muse_matrix_f16 (its first 16 of 128 rows). Prints each kernel's largest error, relative to the
 # largest result; fails above 1e-3 (the kernels round some scales to binary16).
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
 M = Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -15,6 +15,10 @@ blocks = COLS/32
 scales = Array.new(TOKENS) { [rng.rand(0.001..0.01)].pack('e').unpack1('e') }
 codes = Array.new(TOKENS) { Array.new(COLS) { rng.rand(-127..127) } }
 qx = TOKENS.times.map { |t| codes[t].each_slice(32).map { |c| [scales[t]].pack('e') + c.pack('c*') + [c.sum].pack('l<') }.join }.join
+
+# muse_expand_codes' output: each four codes as binary16, 0 and 2 then 1 and 3.
+half = ->(v) { next 0 if v.zero?; m, e = v.abs, 0; e += 1 while m >> (e+1) > 0; (v.negative? ? 0x8000 : 0) | (e+15) << 10 | (m << (10-e) & 1023) }
+EXPANDED = codes.flat_map { |row| row.each_slice(4).flat_map { |a, b, c, d| [half.(a), half.(c), half.(b), half.(d)] } }.pack('S<*')
 
 # The first COLS columns of the first ROWS rows, as a matrix of its own.
 matrix = lambda do |t|
@@ -36,13 +40,14 @@ exact = ->(w) { TOKENS.times.map { |t| w.map { |r| s = 0.0; c = codes[t]; r.each
 bad = 0
 check = lambda do |name, kernel, formats, a, b, want, tokens, grid, wave32|
   words = 0
-  at = {a: a.bytesize/4, b: (b ? b.bytesize : 4)/4, qx: qx.bytesize/4, x: 1, out: 16*ROWS, stats: 64*16, tables: tables.bytesize/4}.to_h { |k, n| s = words; words += (n+31)/16*16; [k, s] }
+  at = {a: a.bytesize/4, b: (b ? b.bytesize : 4)/4, qx: 8*qx.bytesize/4, x: 128*COLS/2, out: 128*ROWS, stats: 64*128, tables: tables.bytesize/4}.to_h { |k, n| s = words; words += (n+31)/16*16; [k, s] }
   shader = File.expand_path("../build/#{kernel}.spv", __dir__)
   M::Compute.open(words*4, File.expand_path('../build/muse_norm.spv', __dir__)) do |ctx, arena|
     code = File.binread(shader)
+    panel = kernel.start_with?('muse_matrix')
     M::Compute.check(M::Compute.public_send(wave32 ? :add_wave32_variant : :add_variant, ctx, code, code.bytesize, 2, formats.pack('L2')))
-    {a: a, b: b, qx: qx, tables: tables}.compact.each { |k, v| arena[at[k]*4, v.bytesize] = v }
-    params = [at[:x], at[:qx], at[:out], COLS, at[:a], b ? at[:b] : 0, 0, 0, at[:tables], ROWS, kernel =~ /swiglu/ ? at[:stats] : 0, 0, tokens]
+    {a: a, b: b, qx: qx, x: (EXPANDED if panel), tables: tables}.compact.each { |k, v| arena[at[k]*4, v.bytesize] = v }
+    params = [at[:x], at[:qx], at[:out], COLS, at[:a], b ? at[:b] : 0, 0, 0, at[:tables], ROWS, kernel =~ /swiglu/ ? at[:stats] : 0, panel ? ROWS/16 : 0, tokens]
     M::Compute.record_grid(ctx, 1, params.pack('L*').ljust(64, "\0"), *grid, 1)
     M::Compute.check(M::Compute.finish(ctx))
     M::Compute.check(M::Compute.run(ctx))
@@ -68,6 +73,7 @@ run = lambda do |name, first, second|
   end
   check.(name, 'tile_matvec', [fa, fb], a, b, want, 1, [ROWS/4, 1], true)
   check.(name, 'tile_prompt', [fa, fb], a, b, want, 16, [ROWS/4, 2], false)
+  check.(name, "muse_matrix_f16#{want_swiglu}", [fa, fb == fa ? 0 : fb], a, b, want, 16, [ROWS/(second ? 64 : 128), 1], true)
   [2, 4, 8, 16].each { |t| check.(name, "muse_verify_rows#{want_swiglu}#{t}", [fa, fb], a, b, want, t, [ROWS/8, 1], true) }
 end
 found = model.tensors.values.select { |t| t.dims.size == 2 && M::MuseGlimmer::TILES.key?(t.type) }

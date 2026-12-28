@@ -241,15 +241,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       # Verification widths under eight read each weight once for all rows.
       return :partial if @batch < 8
-      unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? &&
-             BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
+      unless (@batch % 128).zero? && (rows % 128).zero? && (args[3] % 64).zero? && first >= 32 && (second.zero? || second >= 32)
         return :tile
       end
+      return 'muse_matrix_f16' if !ENV['CITRI_MUSE_BACKBONE'] && (args[3] % 128).zero?
+      return :tile unless BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
       # FP16 products of the weights expanded with their block scales
       # (CITRI_MUSE_BACKBONE=1 selects qwen4_backbone_wmma for comparison).
-      if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
-      else 'muse_matrix_f16'
-      end
+      'qwen4_backbone_wmma'
     end
 
     # The op 26 after a gate and up pair (the statistics of its SwiGLU
@@ -308,16 +307,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, second == first ? 0 : second]), params.pack('L16'), rows/64, @batch/tile]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
       end
       gate, up = @gate_up_rows.fetch(rows)
-      [[gate, args[4]], [up, args[5]]].each do |out, weight|
+      [[gate, args[4], first], [up, args[5], second]].each do |out, weight, format|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/tile]
+        @prompt_dispatches << [prompt_kernel(shader, [format, 0]), params.pack('L16'), rows/tile, @batch/tile]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
@@ -478,7 +477,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prepare_prompt_workspace
       # muse_matrix_f16's activations (reserved before the prompt parameters,
       # which follow the arena's words).
-      if (@batch % 128).zero? && @weights.each_value.any? { |_, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !strips?(t) }
+      if (@batch % 128).zero? && @weights.each_value.any? { |_, t, _| t.dims.size == 2 && TILES.key?(t.type) && !strips?(t) }
         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
       end
       @gate_up_rows ||= {}
