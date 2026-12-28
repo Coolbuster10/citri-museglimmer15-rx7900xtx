@@ -48,6 +48,10 @@ begin
   end
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   service = Citri::Engine::NemoChonk::Service.new(options.delete(:model), **options)
+  # Loading leaves free blocks behind that the C library would keep.
+  GC.start
+  require 'fiddle'
+  Fiddle::Function.new(Fiddle.dlopen(nil)['malloc_trim'], [Fiddle::TYPE_LONG], Fiddle::TYPE_INT).call(0)
   digests = keys&.map { |key| Digest::SHA256.digest(key) }
   private = local.(host.include?(':') ? "[#{host}]" : host)
   app = lambda do |env|

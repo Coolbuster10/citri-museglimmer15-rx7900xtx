@@ -11,18 +11,31 @@ module Citri
       GGUF = Base::GGUF
 
       # Working data of one token or one batch, which all groups of layers share: named
-      # buffers with a row for each token of the largest batch.
+      # buffers with a row for each token of the largest batch. Those of a set are in use at the
+      # same time, and never while another set is: all sets lie in one pool. How large that is
+      # shows only when all graphs are made, so the first ones are made to find out (Work.fit).
       class Work
         attr_reader :ctx, :arena
 
-        def initialize(rows)
-          @rows, @words, @buffers = rows, 64, {} # POSITION and COUNT come first
+        def self.fit(rows)
+          yield(probe = new(rows))
+          new(rows, pool: probe.pool)
         end
 
-        def [](name, words, rows: @rows)
+        def initialize(rows, pool: nil)
+          @rows, @buffers, @sets = rows, {}, Hash.new(0)
+          @pool = pool
+          @words = 64 + (pool || 0) # POSITION and COUNT come first
+        end
+
+        def pool = @sets.values.max || 0
+
+        def [](name, words, rows: @rows, set: nil)
           @buffers[name] ||= begin
-            offset = @words
-            @words += (words * rows + 63) & ~63
+            size = (words * rows + 63) & ~63
+            offset = set ? 64 + @sets[set] : @words
+            set ? @sets[set] += size : @words += size
+            raise RangeError, "#{set} buffers exceed the pool" if @pool && pool > @pool
             raise RangeError, 'working data exceeds a storage buffer' if @words >= 2**30
             [offset, words]
           end
@@ -51,6 +64,7 @@ module Citri
         PARTS = 16     # partial sums of an attention head
         CHUNK = 32     # tokens of a batch whose attention runs at once
         RING = 4
+        CACHED = 8 * 1280 # bytes of the attention caches for a token
         TILED = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0].freeze
         PLAIN = %w[IQ1_S IQ1_M].freeze
         CANDIDATES = 1024 # tokens that the CPU samples from
@@ -348,7 +362,7 @@ module Citri
           x, quant = reading(0)
           suffix = moe ? '_shexp' : ''
           ff = tensor("ffn_up#{suffix}.weight").dims.last
-          up, up_quant = @work[:shared, 12_288], @work[:shared_quant, 12_288 / 32 * 16]
+          up, up_quant = @work[:shared, 12_288, set: :feed_forward], @work[:shared_quant, 12_288 / 32 * 16, set: :feed_forward]
           routed = @work[:routed, @width] if moe
           stage(project("ffn_up#{suffix}", x, quant, up), (project('ffn_latent_up', 0, latent_quant, routed) if moe))
           stage(each_token('square', ff / 32, up, up_quant, input: true))
@@ -358,9 +372,9 @@ module Citri
 
         def delta(routed)
           x, quant = reading(0)
-          raw, mixed = @work[:raw, MIXED], @work[:mixed, MIXED]
-          alpha, beta, gate = @work[:alpha, HEADS], @work[:beta, 3 * HEADS], @work[:gate, 1536]
-          out, out_quant, update = @work[:delta, 1536], @work[:delta_quant, 1536 / 32 * 16], @work[:update, @width]
+          raw, mixed = @work[:raw, MIXED, set: :delta], @work[:mixed, MIXED, set: :delta]
+          alpha, beta, gate = @work[:alpha, HEADS, set: :delta], @work[:beta, 3 * HEADS, set: :delta], @work[:gate, 1536, set: :delta]
+          out, out_quant, update = @work[:delta, 1536, set: :delta], @work[:delta_quant, 1536 / 32 * 16, set: :delta], @work[:update, @width]
           history = keep(:history, RING * MIXED)
           stride = batch? ? MIXED : nil
           mixer = [[project('attn_q', x, quant, raw, stride: stride), project('attn_k', x, quant, raw + 3072, stride: stride),
@@ -377,16 +391,16 @@ module Citri
 
         def attention(routed)
           x, quant = reading(0)
-          q, k, v = @work[:query, 4096], @work[:key, 256], @work[:value, 256]
+          q, k, v = @work[:query, 4096, set: :attention], @work[:key, 256, set: :attention], @work[:value, 256, set: :attention]
           keys, values, index_keys = cache(:keys, 128), cache(:values, 128), cache(:index, 64)
-          index, out_quant, update = @work[:index, 128], @work[:attention_quant, 128 * 16], @work[:update, @width]
+          index, out_quant, update = @work[:index, 128, set: :attention], @work[:attention_quant, 128 * 16, set: :attention], @work[:update, @width]
           rows = [@tokens, CHUNK].min
-          scores, partial = @work[:scores, 16 * SPARSE, rows: CHUNK], @work[:partial, PARTS * 4096, rows: CHUNK]
-          chosen = @work[:chosen, SPARSE, rows: CHUNK]
+          scores, partial = @work[:scores, 16 * SPARSE, rows: CHUNK, set: :attention], @work[:partial, PARTS * 4096, rows: CHUNK, set: :attention]
+          chosen = @work[:chosen, SPARSE, rows: CHUNK, set: :attention]
           sparse = @capacity > SPARSE
           if sparse
-            normed, queries, shares = @work[:index_normed, @width], @work[:index_query, 512], @work[:index_shares, 4]
-            ranks = @work[:ranks, @capacity, rows: CHUNK]
+            normed, queries, shares = @work[:index_normed, @width, set: :attention], @work[:index_query, 512, set: :attention], @work[:index_shares, 4, set: :attention]
+            ranks = @work[:ranks, @capacity, rows: CHUNK, set: :attention]
           end
           mixer = [[project('attn_q', x, quant, q), project('attn_k', x, quant, k), project('attn_v', x, quant, v), project('indexer.attn_k', x, quant, index),
                     (each_token('index_query', @width / 32, x, @width, weight('indexer.q_norm.weight'), weight('indexer.q_norm.bias'), @layer_eps, normed) if sparse),
@@ -438,7 +452,7 @@ module Citri
         def load_tensor(io, t, mode, dest)
           row = Weights.row_size(t)
           rows = t.dims.drop(1).reduce(1, :*)
-          chunk = [32 * 1024**2 / row / 4 * 4, 4].max
+          chunk = [8 * 1024**2 / row / 4 * 4, 4].max
           packed, buffer = "\0" * ([chunk, rows].min * row), +''
           at = 0
           (0...rows).step(chunk) do |start|

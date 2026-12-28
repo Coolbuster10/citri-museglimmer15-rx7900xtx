@@ -18,8 +18,9 @@ input, want = File.binread("#{ref}/attn_norm-#{layer}.bin"), File.binread("#{ref
 picks = File.binread("#{ref}/indexer_top_k-#{layer}.bin").unpack('l*').each_slice(2048).to_a
 count, batch = input.bytesize / 12_288, 512
 life = Compute::Lifetime.new
-work = Work.new(batch)
-graph = AttentionOnly.new(gguf, [layer], 65_536, work, batches: [batch])
+make = ->(work) { AttentionOnly.new(gguf, [layer], 65_536, work, batches: [batch]) }
+work = Work.fit(batch, &make)
+graph = make.(work)
 work.open(life)
 graph.open(life).load
 read, out = work[:read, 6144], work[:attention_quant, 2048]

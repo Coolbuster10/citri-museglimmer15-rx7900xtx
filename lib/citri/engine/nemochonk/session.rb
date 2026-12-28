@@ -13,8 +13,9 @@ module Citri
         end
         attr_reader :ids
 
-        def initialize(model, budget: 256 << 20)
-          @model, @budget = model, budget
+        # room: how many bytes of memory may be taken now.
+        def initialize(model, budget: 256 << 20, room: -> { budget })
+          @model, @budget, @room = model, budget, room
           @ids, @checkpoints, @chats = [], {}, []
         end
 
@@ -83,11 +84,15 @@ module Citri
         def keep
           count = @checkpoints.keys.max or return
           return if count < GAIN
+          @chats.shift while @chats.any? && @room.call < size_of(count)
+          return if @room.call < size_of(count)
           chat = Chat.new(@ids.first(count), @checkpoints[count], @model.export_caches(count))
           @chats.reject! { |c| c.ids.size <= count && chat.ids[0, c.ids.size] == c.ids }
           @chats << chat
           @chats.shift while @chats.sum(&:bytes) > @budget
         end
+
+        def size_of(count) = @checkpoints[count].flatten.sum(&:bytesize) + count * @model.bytes_per_token
 
         def fetch(chat)
           @chats.delete(chat)

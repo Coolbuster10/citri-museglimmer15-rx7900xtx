@@ -25,10 +25,13 @@ module Citri
           whole = layers.nil?
           layers ||= (0...@gguf.metadata.fetch('nemochonk.block_count')).to_a
           groups = Graph.split(@gguf, layers, capacity)
-          @work = Work.new(batches.max || 1)
-          @graphs = groups.each_with_index.map do |group, i|
-            Graph.new(@gguf, group, capacity, @work, batches: batches, embed: whole && i.zero?, head: whole && i + 1 == groups.size)
+          make = lambda do |work|
+            groups.each_with_index.map do |group, i|
+              Graph.new(@gguf, group, capacity, work, batches: batches, embed: whole && i.zero?, head: whole && i + 1 == groups.size)
+            end
           end
+          @work = Work.fit(batches.max || 1, &make)
+          @graphs = make.(@work)
           @work.open(@life)
           @graphs.each { |g| g.open(@life, profile: profile) }
           @graphs.each do |g|
@@ -93,6 +96,7 @@ module Citri
           @position = position
         end
 
+        def bytes_per_token = Graph::CACHED
         def bytes = @work.bytes + @graphs.sum(&:bytes)
         def close = @life.close
 

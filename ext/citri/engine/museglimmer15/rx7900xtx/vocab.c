@@ -33,6 +33,8 @@ static const struct llama_vocab *vocabulary(VALUE value) {
 static VALUE vocab_open(VALUE self, VALUE path) {
     struct llama_model_params params = llama_model_default_params();
     params.vocab_only = true;
+    ggml_backend_dev_t none[] = {NULL}; /* the tokenizer needs no GPU memory */
+    params.devices = none;
     struct llama_model **model;
     VALUE result = TypedData_Make_Struct(vocab_class, struct llama_model *, &model_type, model);
     *model = llama_model_load_from_file(StringValueCStr(path), params);

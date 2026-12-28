@@ -12,6 +12,10 @@ module Citri
       class Service
         include Citri::OpenAI
 
+        # Another chat is worth keeping only while this much memory stays available.
+        KEEP_FREE = 1280 << 20
+        def self.available = File.read('/proc/meminfo')[/^MemAvailable:\s+(\d+)/, 1].to_i << 10
+
         attr_reader :model_id, :context_size, :default_seed, :max_output_tokens
         Prepared = Struct.new(:ids, :sampling, :chat, :prefix) do
           def prompt_tokens = ids.size
@@ -28,7 +32,7 @@ module Citri
           @specials = specials.sort_by { |_, text, _| -text.bytesize }
           ids = specials.to_h { |id, text, _| [text, id] }
           @think, @end_think, @call, @arguments, @instruction = %w[[THINK] [/THINK] [TOOL_CALLS] [ARGS] [INST]].map { |name| ids.fetch(name) }
-          @session = Session.new(@model, budget: chat_cache_mib << 20)
+          @session = Session.new(@model, budget: chat_cache_mib << 20, room: -> { Service.available - KEEP_FREE })
           @defaults = {temperature: metadata.fetch('general.sampling.temp', 1.0), top_p: metadata.fetch('general.sampling.top_p', 1.0),
                        min_p: metadata.fetch('general.sampling.min_p', 0.0), top_k: metadata.fetch('general.sampling.top_k', 0)}
         end

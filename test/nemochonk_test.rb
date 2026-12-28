@@ -64,6 +64,7 @@ class NemoChonkTest < Minitest::Test
   # A model whose state is the list of the tokens it read, which only a copy can take back.
   class FakeModel
     attr_reader :state, :caches, :reads
+    def bytes_per_token = 1
     def initialize = (@state, @caches, @reads = [], [], [])
     def reset = @state = []
     def export_state = [@state.map(&:to_s)]
@@ -104,6 +105,33 @@ class NemoChonkTest < Minitest::Test
       known
     end
     assert_operator starts.count(&:positive?), :>, 200
+  end
+
+  def test_no_chat_is_kept_when_memory_is_short
+    model = FakeModel.new
+    room = 1 << 30
+    session = NemoChonk::Session.new(model, room: -> { room })
+    ask = ->(ids) { session.start(ids).tap { |known| session.read(ids, known) } }
+    long = [1] + [3] * 2000
+    ask.(long)
+    ask.([5, 6, 7])
+    assert_equal 2000, ask.(long)
+    room = 100
+    ask.([5, 6, 7])
+    assert_equal 0, ask.(long)
+    assert_equal long, model.state
+  end
+
+  def test_working_buffers_of_a_set_share_their_place_with_other_sets
+    make = lambda do |work|
+      [work[:always, 100], work[:a, 100, set: :one], work[:b, 100, set: :one], work[:c, 150, set: :two]]
+    end
+    work = NemoChonk::Work.fit(2, &make)
+    always, a, b, c = make.(work)
+    assert_equal a, c
+    assert_operator b, :>=, a + 200
+    assert_operator always, :>=, [b + 200, c + 300].max
+    assert_raises(RangeError) { work[:d, 1000, set: :two] }
   end
 
   def test_a_side_question_does_not_cost_the_chat
