@@ -1,0 +1,25 @@
+#!/usr/bin/env ruby
+# nemo-greedy MODEL REFERENCE [profile]: continues llama.cpp's prompt and compares the greedy tokens.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'citri/engine/nemochonk/model'
+include Citri::Engine::NemoChonk
+now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+free = -> { File.read('/proc/meminfo')[/MemAvailable:\s+(\d+)/, 1].to_i / 1024 }
+prompt = File.binread("#{ARGV[1]}/tokens.bin").unpack('l<*')
+want = File.binread("#{ARGV[1]}/greedy.bin").unpack('l<*')
+t0 = now.()
+model = Model.new(ARGV[0], 2048, profile: ARGV[2] == 'profile')
+puts format('%s: %d groups, %.0f MiB, loaded in %.1f s, %d MiB free', model.name, model.graphs.size, model.bytes / 1048576.0, now.() - t0, free.())
+token = prompt.map { |t| model.step(t) }.last
+got, times = [], []
+want.size.times { got << token; t = now.(); token = model.step(token); times << now.() - t }
+same = got.zip(want).take_while { |a, b| a == b }.size
+puts "same tokens: #{same} of #{want.size}"
+puts format('writing: %.2f tok/s, median %.1f ms, slowest %.1f ms', times.size / times.sum, times.sort[times.size / 2] * 1e3, times.max * 1e3)
+if ARGV[2] == 'profile'
+  sums = Hash.new(0.0)
+  model.graphs.each { |g| g.times.each { |k, ms| sums[k] += ms } }
+  puts format('GPU %.1f ms', sums.values.sum)
+  sums.sort_by { |_, ms| -ms }.each { |k, ms| puts format('%7.2f  %s', ms, k) }
+end
+model.close
