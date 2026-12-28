@@ -13,7 +13,7 @@
 // with a token is xs * (fx_g * sum(q*c) + fy_g * sum(c)): sixteen
 // 16x16x16 int8 products give sum(q*c) exactly in int32, and the factors
 // fold it into FP32 once per group. A workgroup of THREADS/32 waves32 owns
-// ROWS rows (128, or 64) and TOKENS tokens (128, or 64), each wave 32 rows
+// ROWS rows (64, or 128 for SWIGLU) and TOKENS tokens, each wave 32 rows
 // by ACC_C*16 tokens, so that per sixteen columns two weight tiles and ACC_C
 // activation tile loads feed 2*ACC_C products. The weights are strips of
 // sixteen rows (citri_row_strips): lane l keeps its own rows' words in
@@ -23,15 +23,10 @@
 // of lane l: row 2i+l/16, column l%16) is checked at startup; a mismatch
 // writes NaN.
 //
-// Which options are fastest depends on the driver (RX 7900 XTX, Python
-// prefill): RADV before Mesa 25.3 runs the 128-row, 128-token, 8-wave tile
-// without options fastest. From 25.3, RADV runs shaders that use shared
-// memory in CU mode, where 64-token, 4-wave tiles with FETCHOPT (64 rows,
-// and 128 rows for SWIGLU so both emit 64 output rows) halve shared memory
-// and fit multiple workgroups per CU (see shaders.mk and
-// MuseGlimmer.matrix_rows).
-//
-// FETCHOPT: only the threads that store them load a token's code sums.
+// A workgroup of four waves and 64 tokens stages 9.2 KiB, so that several
+// fit in a CU where RADV runs these shaders in CU mode (from Mesa 25.3). 128
+// rows by 128 tokens in eight waves is 7% slower there, and at most 1% faster
+// in WGP mode, before 25.3.
 //
 // SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
 // alternate sixteen gate rows (weights a) and the same sixteen up rows
@@ -45,15 +40,13 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 // Weight tensors start 16-word aligned.
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 weight_quads[]; };
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
-#ifndef ROWS
+#ifdef SWIGLU
 #define ROWS 128
+#else
+#define ROWS 64
 #endif
-#ifndef TOKENS
-#define TOKENS 128
-#endif
-#ifndef THREADS
-#define THREADS 256
-#endif
+#define TOKENS 64
+#define THREADS 128
 // Row groups of 32 (a wave's rows), waves per row group, and each wave's
 // tiles of 16 tokens.
 #define RG (ROWS/32)
@@ -99,9 +92,8 @@ uint own_at[2], own_factor_at[2];
 
 // Each thread stages AB activation blocks per stage; their addresses advance
 // by four blocks a stage. x_at: its first activation code word; total_at: the
-// code sum word of the first block of token t%TOKENS. Without FETCHOPT every
-// thread loads the sums, without branches, so that the compiler need not wait
-// for the loads before the stage's matrix products.
+// code sum word of the first block of token t, which the first TOKENS threads
+// load.
 uint x_at[AB], total_at;
 
 void fetch(uint s,out Staged d) {
@@ -118,9 +110,7 @@ void fetch(uint s,out Staged d) {
     // A group's eight code sums, fetched with its first stage.
     uint at=total_at+40*s;
     d.total=0;
-#ifdef FETCHOPT
     if(gl_LocalInvocationIndex<TOKENS)
-#endif
     [[unroll]] for(uint b=0;b<8;b++) d.total+=int(w[at+10*b]);
 }
 

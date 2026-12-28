@@ -54,7 +54,8 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
 // Keys key-major ([key][channel]); values channel-major ([channel][key]),
 // as FP16 pairs in words. Both are row-major A operands, with rows padded
 // so that the sixteen rows of a tile load fall in different shared-memory
-// banks. Before the chunk loop the same memory stages the queries, unpadded.
+// banks. Over a full cache, the same memory stages the queries before the
+// chunk loop, unpadded.
 #define KEY_STRIDE ((DIM+8)/2)
 #define VALUE_STRIDE ((KEYS+8)/2)
 #define VALUES (KEYS*KEY_STRIDE)
@@ -66,7 +67,7 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
 #define WEIGHT_WORDS (WAVES*2*16*8)
 #define FACTORS (WEIGHTS+2*WEIGHT_WORDS)
 shared uint staged[FACTORS+2*WAVES*16];
-#elif defined(REGISTER_QUERIES) && defined(FULL_CACHE)
+#elif defined(FULL_CACHE)
 // All waves' queries at once, sixteen columns each.
 #define STAGED_QUERIES
 shared uint staged[WAVES*16*DIM/2];
@@ -80,13 +81,13 @@ uint position_of(uint slot) {
     if(p.ring==0) return slot;
     return slot<=last_ring_slot ? slot+wrap_base : slot+wrap_base-p.ring;
 }
-#ifdef REGISTER_QUERIES
+#ifndef ROLES
 uint batch_base, seen_rows;
 #endif
 bool visible(uint slot,uint pos) {
     if(slot>last_slot) return false;
     uint at=position_of(slot);
-#ifdef REGISTER_QUERIES
+#ifndef ROLES
     if(p.seen!=0 && at>=batch_base) return ((seen_rows>>(at-batch_base))&1u)!=0;
 #endif
     if(at>pos) return p.noncausal!=0;
@@ -160,7 +161,7 @@ void copy_ring(uint slot0,uint kvhead) {
 
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
-#ifdef REGISTER_QUERIES
+#ifndef ROLES
     // Batches of up to eight tokens (verification windows): a wave's sixteen
     // columns are two query heads of eight tokens each, so that no column
     // repeats a token; the workgroup covers twice the heads.
@@ -327,10 +328,9 @@ void main() {
         barrier();
         [[unroll]] for(uint d=0;d<8;d++) coopMatLoad(query[d],staged,dst+8*d,DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
     }
-#elif defined(REGISTER_QUERIES)
-    // Short batches: Q^T as eight B operands (channels by tokens) built in
-    // registers, without barriers. B element e of lane l is channel 16d+e
-    // of token l%16 (more registers than prompt batches can spare).
+#else
+    // Q^T as eight B operands (channels by tokens) built in registers,
+    // without barriers. B element e of lane l is channel 16d+e of token l%16.
     {
         uint token=min(token0+column_token,p.batch-1), at=p.q+(token*p.heads+head)*DIM;
         [[unroll]] for(uint d=0;d<8;d++) {
@@ -339,35 +339,11 @@ void main() {
             [[unroll]] for(uint e=0;e<16;e++) query[d][e]=float16_t(x[e]);
         }
     }
-#else
-    // Stage this wave's queries as FP16 through the K/V buffers, four waves
-    // at a time, and keep Q^T as eight B operands (channels by tokens).
-    for(uint round=0;round<(WAVES+3)/4;round++) {
-        if(wave/4==round) {
-            uint dst=(wave%4)*16*DIM;
-            // Each lane's 32 pairs of channels load at once (a loop that
-            // stores after each load waits for it every time).
-            uint pairs[32];
-            [[unroll]] for(uint k=0;k<32;k++) {
-                uint i=lane+32*k, token=min(token0+i/(DIM/2),p.batch-1), at=p.q+(token*p.heads+head)*DIM+2*(i%(DIM/2));
-                pairs[k]=packFloat2x16(f16vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1])));
-            }
-            [[unroll]] for(uint k=0;k<32;k++) staged[dst/2+lane+32*k]=pairs[k];
-        }
-        barrier();
-        if(wave/4==round) {
-            uint dst=(wave%4)*16*DIM;
-            [[unroll]] for(uint d=0;d<8;d++) {
-                coopMatLoad(query[d],staged,dst/2+8*d,DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
-            }
-        }
-        barrier();
-    }
 #endif
 
     // This lane's token, and its half of each 16-key tile.
     uint token_pos=w[p.pos+min(token0+column_token,p.batch-1)], half_row=lane/16;
-#ifdef REGISTER_QUERIES
+#ifndef ROLES
     if(p.seen!=0) {
         batch_base=w[p.pos];
         token_pos=w[p.rope+min(token0+column_token,p.batch-1)];
