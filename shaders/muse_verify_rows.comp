@@ -22,8 +22,8 @@ spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4464],
 // words does not wait for the next chunk's.
 //
 // Other formats (the specialization constants; a gate and up pair may have
-// two) decode each block with load_quant_block, in the same lane order, so
-// that results remain decode's; they load each chunk when they use it.
+// two) decode each block with load_quant_block, in the same lane order; they
+// load each chunk when they use it.
 //
 // SWIGLU (weights a and b, the gate and up rows): the output is
 // silu(gate)*up, and each wave raises token t's absolute maximum in slot
@@ -55,6 +55,20 @@ layout(constant_id=1) const uint second_format=0; // the up rows', 0 for the gat
 // code words, code sum).
 shared uint staged_x[TOKENS*32*10];
 
+// finish_quant_dot's terms without the token's scale: a block's result is
+// dot(factors, sums of its halves) + dot(minimums, sums of the halves' inputs).
+bool one_factor(uint fmt) { return fmt==G_IQ3S || fmt==G_IQ3XXS || fmt==G_Q8 || fmt==G_IQ4XS || fmt==G_Q20 || fmt==G_Q4 || fmt==G_Q5; }
+bool has_minimums(uint fmt) { return fmt==G_Q2 || fmt==G_Q4 || fmt==G_Q5; }
+void block_terms(QuantBlock block,uint fmt,out vec2 factors,out vec2 minimums) {
+    minimums=fmt==G_Q2 ? block.mins : vec2(block.factors.y);
+    if(fmt==G_Q8 || fmt==G_IQ4XS || fmt==G_Q20) factors=vec2(block.d);
+    else if(fmt==G_IQ3S) factors=vec2(block.d*block.factors.x);
+    else if(fmt==G_IQ3XXS) factors=vec2(block.d*block.factors.x*0.5);
+    else if(fmt==G_IQ2XXS || fmt==G_IQ2XS || fmt==G_IQ2S) factors=block.d*0.25*block.factors;
+    else if(fmt==G_Q4 || fmt==G_Q5) factors=vec2(block.factors.x);
+    else factors=block.factors;
+}
+
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
     uint row0=(gl_WorkGroupID.x*WAVES+wave)*ROWS;
@@ -64,40 +78,55 @@ void main() {
     const uint PAIRS=(TOKENS*32+32*WAVES-1)/(32*WAVES);
     const uint fmt_a=(format&255)-32, fmt_b=second_format==0 ? fmt_a : second_format-32;
     if(fmt_a!=G_Q4 || fmt_b!=G_Q4) {
+        // A token's blocks share one scale (prepare quantizes whole rows), which
+        // applies after the loop, and only the code words are staged.
+        const bool sums_a=has_minimums(fmt_a), sums_b=MATS==2 && has_minimums(fmt_b);
         for(uint k=0;k<chunks;k++) {
             barrier();
             [[unroll]] for(uint u=0;u<PAIRS;u++) {
                 uint pair=tid+32*WAVES*u;
                 if(PAIRS*32*WAVES==TOKENS*32 || pair<TOKENS*32) {
                     uint at=p.qx+((pair/32)*blocks+min(32*k+pair%32,blocks-1))*10;
-                    [[unroll]] for(uint j=0;j<10;j++) staged_x[pair*10+j]=w[at+j];
+                    [[unroll]] for(uint j=0;j<8;j++) staged_x[pair*10+j]=w[at+1+j];
                 }
             }
             barrier();
             uint i=32*k+lane;
             if(i>=blocks) continue;
-            QuantBlock block[MATS][ROWS];
-            [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint r=0;r<ROWS;r++)
-                if(m==0) load_quant_block(p.a,fmt_a,min(row0+r,p.rows-1)*blocks+i,block[m][r]);
-                else load_quant_block(p.b,fmt_b,min(row0+r,p.rows-1)*blocks+i,block[m][r]);
+            uint codes[MATS][ROWS][8];
+            vec2 factors[MATS][ROWS], minimums[MATS][ROWS];
+            [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint r=0;r<ROWS;r++) {
+                QuantBlock block;
+                if(m==0) load_quant_block(p.a,fmt_a,min(row0+r,p.rows-1)*blocks+i,block);
+                else load_quant_block(p.b,fmt_b,min(row0+r,p.rows-1)*blocks+i,block);
+                codes[m][r]=block.codes;
+                block_terms(block,m==0 ? fmt_a : fmt_b,factors[m][r],minimums[m][r]);
+            }
             [[unroll]] for(uint t=0;t<TOKENS;t++) {
                 uint q=(t*32+lane)*10;
-                float scale=uintBitsToFloat(staged_x[q]);
                 int x[8];
-                [[unroll]] for(uint j=0;j<8;j++) x[j]=int(staged_x[q+1+j]);
-                int xsum=int(staged_x[q+9]);
+                [[unroll]] for(uint j=0;j<8;j++) x[j]=int(staged_x[q+j]);
+                vec2 xsums=vec2(0);
+                if(sums_a || sums_b) {
+                    ivec2 total=ivec2(0);
+                    [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint j=0;j<4;j++) total[h]+=dotPacked4x8EXT(0x01010101,x[4*h+j]);
+                    xsums=vec2(total);
+                }
                 [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint r=0;r<ROWS;r++) {
-                    // quant_dot's sums and finish.
-                    bool minimums=(m==0 ? fmt_a : fmt_b)==G_Q2;
-                    ivec2 sums=ivec2(0), xsums=ivec2(0);
-                    [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint j=0;j<4;j++) {
-                        sums[h]+=dotPacked4x8EXT(int(block[m][r].codes[4*h+j]),x[4*h+j]);
-                        if(minimums) xsums[h]+=dotPacked4x8EXT(0x01010101,x[4*h+j]);
-                    }
-                    if(m==0) sum[r][t].x+=finish_quant_dot(block[m][r],fmt_a,scale,sums,xsums,xsum);
-                    else sum[r][t].y+=finish_quant_dot(block[m][r],fmt_b,scale,sums,xsums,xsum);
+                    ivec2 sums=ivec2(0);
+                    [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint j=0;j<4;j++)
+                        sums[h]+=dotPacked4x8EXT(int(codes[m][r][4*h+j]),x[4*h+j]);
+                    float v=m==0 ? sum[r][t].x : sum[r][t].y;
+                    if(one_factor(m==0 ? fmt_a : fmt_b)) v=fma(float(sums.x+sums.y),factors[m][r].x,v);
+                    else v=fma(float(sums.y),factors[m][r].y,fma(float(sums.x),factors[m][r].x,v));
+                    if(m==0 ? sums_a : sums_b) v=fma(xsums.y,minimums[m][r].y,fma(xsums.x,minimums[m][r].x,v));
+                    if(m==0) sum[r][t].x=v; else sum[r][t].y=v;
                 }
             }
+        }
+        [[unroll]] for(uint t=0;t<TOKENS;t++) {
+            float scale=uintBitsToFloat(w[p.qx+t*blocks*10]);
+            [[unroll]] for(uint r=0;r<ROWS;r++) sum[r][t]*=scale;
         }
     } else {
     // Q4_K rows are whole super-blocks (eight blocks), so block i's place in

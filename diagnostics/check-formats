@@ -2,7 +2,7 @@
 # Check the projection kernels against ggml's dequantization, for one matrix of
 # each quantized type in MODEL (and one gate and up pair of two types, if any):
 # 128 rows by 16 random activation rows, for tile_matvec, tile_prompt,
-# muse_verify_rows2 to 16 and muse_matrix_f16 (its first 16 of 128 rows). Prints each kernel's largest error, relative to the
+# muse_verify_rows2 to 8, muse_verify_matrix and muse_matrix_f16 (its first 16 of 128 rows). Prints each kernel's largest error, relative to the
 # largest result; fails above 1e-3 (the kernels round some scales to binary16).
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
 M = Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -74,7 +74,8 @@ run = lambda do |name, first, second|
   check.(name, 'tile_matvec', [fa, fb], a, b, want, 1, [ROWS/4, 1], true)
   check.(name, 'tile_prompt', [fa, fb], a, b, want, 16, [ROWS/4, 2], false)
   check.(name, "muse_matrix_f16#{want_swiglu}", [fa, fb == fa ? 0 : fb], a, b, want, 16, [ROWS/(second ? 64 : 128), 1], true)
-  [2, 4, 8, 16].each { |t| check.(name, "muse_verify_rows#{want_swiglu}#{t}", [fa, fb], a, b, want, t, [ROWS/8, 1], true) }
+  [2, 4, 8].each { |t| check.(name, "muse_verify_rows#{want_swiglu}#{t}", [fa, fb], a, b, want, t, [ROWS/8, 1], true) }
+  check.(name, "muse_verify_matrix#{want_swiglu}", [fa, fb], a, b, want, 16, [ROWS/(second ? 16 : 32), 1], true)
 end
 found = model.tensors.values.select { |t| t.dims.size == 2 && M::MuseGlimmer::TILES.key?(t.type) }
 found.uniq(&:type).each { |t| run.(t.type, t, nil) }

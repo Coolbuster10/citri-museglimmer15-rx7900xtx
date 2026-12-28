@@ -1,0 +1,49 @@
+#!/usr/bin/env ruby
+# Time the projections of MODEL's layer (default 20) for 1, 4, 8 and 16 token
+# rows: tile_matvec, muse_verify_rows and muse_verify_matrix, ms per dispatch and
+# GB/s of weights. FFN gate and up run as one pair. ROWS_PER_GROUP: the rows of muse_verify_rows'
+# workgroups, [without, with SwiGLU].
+require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
+M = Citri::Engine::MuseGlimmer15::RX7900XTX
+abort "usage: #{$0} MODEL.gguf [LAYER...]" if ARGV.empty?
+per = ENV.fetch('ROWS_PER_GROUP', '8,8').split(',').map(&:to_i)
+model = M::GGUF.new(ARGV[0], recode: false)
+tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
+layers = ARGV.drop(1).map(&:to_i)
+layers = [20] if layers.empty?
+totals = Hash.new(0.0)
+layers.product([%w[ffn_gate ffn_up], %w[ffn_down], %w[attn_q], %w[attn_output]]).each do |layer, names|
+  ts = names.map { |n| model.tensors.fetch("blk.#{layer}.#{n}.weight") }
+  cols, rows = ts[0].dims
+  sizes = ts.map { |t| M::Weights.row_size(t)*rows }
+  at, words = {}, 0
+  {a: sizes[0], b: sizes[1] || 4, qx: 16*cols/32*40, out: 16*rows*4, stats: 4096, tables: tables.bytesize}.each { |k, n| at[k] = words; words += (n/4+31)/16*16 }
+  M::Compute.open(words*4, File.expand_path('../build/muse_norm.spv', __dir__)) do |ctx, arena|
+    File.open(model.path, 'rb') { |io| ts.each_with_index { |t, i| M::Weights.load(io, t, arena+at[%i[a b][i]]*4, false, tile_words: M::MuseGlimmer::TILES.fetch(t.type).last) } }
+    qx = ([0.001].pack('e')+Random.new(1).bytes(32)+[3].pack('l<'))*(16*cols/32)
+    arena[at[:qx]*4, qx.bytesize] = qx
+    arena[at[:tables]*4, tables.bytesize] = tables
+    M::Compute.check(M::Compute.upload(ctx))
+    formats = ts.map { |t| M::MuseGlimmer::TILES.fetch(t.type).first }
+    line = [1, 4, 8, 16].each_with_index.map do |w, i|
+      matrix = w == 16
+      name = w == 1 ? 'tile_matvec' : matrix ? "muse_verify_matrix#{'_swiglu' if ts[1]}" : "muse_verify_rows#{'_swiglu' if ts[1]}#{w}"
+      code = File.binread(File.expand_path("../build/#{name}.spv", __dir__))
+      M::Compute.check(M::Compute.add_wave32_variant(ctx, code, code.bytesize, 2, [formats[0], formats[1] || 0].pack('L2')))
+      params = [0, at[:qx], at[:out], cols, at[:a], ts[1] ? at[:b] : 0, 0, 0, at[:tables], rows, ts[1] ? at[:stats] : 0, 0, w].pack('L*').ljust(64, "\0")
+      M::Compute.check(M::Compute.begin_extra(ctx, i))
+      n = 8
+      n.times { M::Compute.record_grid(ctx, 1+i, params, rows/(w == 1 ? 4 : matrix ? 32/ts.size : per[ts.size-1]), 1, 1) }
+      M::Compute.check(M::Compute.finish(ctx))
+      ms = Array.new(5) do
+        t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        M::Compute.check(M::Compute.run_chain([ctx], 1, i+2, true))
+        (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)*1000/n
+      end.min
+      totals[w] += ms
+      format('%2d: %6.2f ms %5.1f GB/s', w, ms, sizes.sum/ms/1e6)
+    end
+    puts format('%-30s %s', ts.map { |t| "#{names[0]} #{t.type}" }.join('+')[0, 30], line.join('   '))
+  end
+end
+puts "sum #{totals.map { |w, ms| format('%d: %.1f ms', w, ms) }.join('  ')}"

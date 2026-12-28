@@ -1,0 +1,150 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// muse_verify_rows for up to 16 token rows on FP16 matrix instructions, for
+// weights in any format load_quant_block decodes: the weights expand to FP16
+// with their own scales and the products accumulate in FP32, as in
+// muse_matrix_f16, whose results these are.
+//
+// Lane l builds both operands in registers, as muse_verify_int8 does: row
+// l%16 of each weight tile and token l%16's codes. Lanes l and l+16 take one
+// block each of a 64-column step and swap them, so that nothing loads or
+// decodes twice. Each half multiplies its own block first: the halves hold
+// repeated operands and compute different rows, each from its own copy, so
+// their orders may differ (diagnostics/check-formats covers this). A workgroup owns two weight tiles (32 rows, or with SWIGLU
+// 16 gate and 16 up rows); its KSPLIT waves take alternate steps, so that
+// they read a whole cache line of the compact tiles together, and their sums
+// add up at the end. A step's blocks load while the previous one computes.
+//
+// The outputs and SWIGLU's statistics are muse_verify_rows'.
+#ifndef KSPLIT
+#define KSPLIT 4
+#endif
+layout(local_size_x=32*KSPLIT) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
+layout(constant_id=0) const uint format=44;
+layout(constant_id=1) const uint second_format=0; // the up rows', 0 for the gate's
+#include "private_words.glsl"
+#define WEIGHT_DATA private_words
+#include "tile_dot.glsl"
+#include "expand_half.glsl"
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+shared float reduced[KSPLIT][2][256];
+shared float layout_probe[256];
+
+const uint fmt_a=(format&255)-32, fmt_b=second_format==0 ? fmt_a : second_format-32;
+#ifdef SWIGLU
+#define UP 1
+#else
+#define UP 0
+#endif
+
+struct Step { QuantBlock block[2]; uint x[8]; };
+uint blocks, row_at[2], x_at;
+
+void fetch(uint k,out Step s) {
+    uint i=min(2*k+gl_SubgroupInvocationID/16,blocks-1);
+    load_quant_block(p.a,fmt_a,row_at[0]+i,s.block[0]);
+#ifdef SWIGLU
+    load_quant_block(p.b,fmt_b,row_at[1]+i,s.block[1]);
+#else
+    load_quant_block(p.a,fmt_a,row_at[1]+i,s.block[1]);
+#endif
+    [[unroll]] for(uint j=0;j<8;j++) s.x[j]=w[x_at+10*i+j];
+}
+
+void compute(Step s,inout MAT(float,gl_MatrixUseAccumulator) acc[2]) {
+    uint own[3][16];
+    [[unroll]] for(uint j=0;j<8;j++) {
+        uvec2 g=weight_pair(s.block[0],fmt_a,j), u=weight_pair(s.block[1],UP==1 ? fmt_b : fmt_a,j), v=expand_bytes(s.x[j],true,1.0,0);
+        own[0][2*j]=g.x; own[0][2*j+1]=g.y;
+        own[1][2*j]=u.x; own[1][2*j+1]=u.y;
+        own[2][2*j]=v.x; own[2][2*j+1]=v.y;
+    }
+    uint other[3][16];
+    [[unroll]] for(uint m=0;m<3;m++) [[unroll]] for(uint j=0;j<16;j++) other[m][j]=subgroupShuffleXor(own[m][j],16);
+    [[unroll]] for(uint h=0;h<2;h++) [[unroll]] for(uint part=0;part<2;part++) {
+        uint words[3][8];
+        [[unroll]] for(uint m=0;m<3;m++) [[unroll]] for(uint j=0;j<8;j++) words[m][j]=h==0 ? own[m][8*part+j] : other[m][8*part+j];
+        MAT(float16_t,gl_MatrixUseB) xb;
+        [[unroll]] for(uint j=0;j<8;j++) { f16vec2 v=unpackFloat2x16(words[2][j]); xb[2*j]=v.x; xb[2*j+1]=v.y; }
+        [[unroll]] for(uint m=0;m<2;m++) {
+            MAT(float16_t,gl_MatrixUseA) wa;
+            [[unroll]] for(uint j=0;j<8;j++) { f16vec2 v=unpackFloat2x16(words[m][j]); wa[2*j]=v.x; wa[2*j+1]=v.y; }
+            acc[m]=coopMatMulAdd(wa,xb,acc[m]);
+        }
+    }
+}
+
+void main() {
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex, c=lane%16;
+    blocks=p.cols/32;
+    uint steps=(blocks+1)/2;
+#ifdef SWIGLU
+    row_at[0]=row_at[1]=(gl_WorkGroupID.x*16+c)*blocks;
+#else
+    row_at[0]=(gl_WorkGroupID.x*32+c)*blocks;
+    row_at[1]=row_at[0]+16*blocks;
+#endif
+    x_at=p.qx+min(c,p.tokens-1)*blocks*10+1;
+    MAT(float,gl_MatrixUseAccumulator) acc[2];
+    acc[0]=acc[1]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    Step even,odd;
+    fetch(wave,even);
+    for(uint k=wave;k<steps;k+=2*KSPLIT) {
+        fetch(k+KSPLIT,odd);
+        compute(even,acc);
+        if(k+KSPLIT>=steps) break;
+        fetch(k+2*KSPLIT,even);
+        compute(odd,acc);
+    }
+
+    for(uint i=tid;i<256;i+=32*KSPLIT) layout_probe[i]=float(i);
+    [[unroll]] for(uint m=0;m<2;m++) [[unroll]] for(uint i=0;i<8;i++) reduced[wave][m][(2*i+lane/16)*16+c]=acc[m][i];
+    barrier();
+    if(wave!=0) return;
+    bool expected;
+    {
+        MAT(float,gl_MatrixUseAccumulator) index;
+        MAT(float16_t,gl_MatrixUseA) aindex;
+        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8 && aindex.length()==16;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+c;
+        expected=subgroupAll(ok);
+    }
+#ifndef SWIGLU
+    if(p.stats!=0 && gl_WorkGroupID.x==0) for(uint i=lane;i<64*p.tokens;i+=32) w[p.stats+i]=0;
+#endif
+    if(c>=p.tokens) return;
+    float scale=uintBitsToFloat(w[x_at-1]), poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    if(p.inv!=0) scale*=uintBitsToFloat(w[p.inv+c]);
+    float v[2][8];
+    [[unroll]] for(uint m=0;m<2;m++) [[unroll]] for(uint i=0;i<8;i++) {
+        float sum=0;
+        [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=reduced[u][m][(2*i+lane/16)*16+c];
+        v[m][i]=sum*scale+poison;
+    }
+#ifdef SWIGLU
+    float peak=0;
+    [[unroll]] for(uint i=0;i<8;i++) {
+        float h=v[0][i]/(1.0+exp(-v[0][i]))*v[1][i];
+        w[p.outvec+c*p.rows+gl_WorkGroupID.x*16+2*i+lane/16]=floatBitsToUint(h);
+        peak=max(peak,abs(h));
+    }
+    atomicMax(w[p.stats+64*c+gl_WorkGroupID.x%64],floatBitsToUint(peak));
+#else
+    [[unroll]] for(uint m=0;m<2;m++) [[unroll]] for(uint i=0;i<8;i++) {
+        uint row=gl_WorkGroupID.x*32+16*m+2*i+lane/16;
+        float h=v[m][i];
+        if(p.residual!=0) h+=uintBitsToFloat(w[p.residual+c*p.rows+row]);
+        w[p.outvec+c*p.rows+row]=floatBitsToUint(h);
+    }
+#endif
+}
