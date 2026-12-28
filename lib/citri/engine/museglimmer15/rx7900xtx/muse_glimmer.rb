@@ -772,10 +772,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # What belongs to a session (the K/V and the rings) lies together, in whole
     # pages, so that it can be bound to other memory (SessionSlots): the words
-    # first...last. Its parts are 16-byte aligned.
+    # first...last. Its parts are 16-byte aligned. The page is that of sparse
+    # binding: 64 KiB in RADV since Mesa 26.2, 4 KiB before.
     attr_reader :session_span
     public :session_span
-    PAGE_WORDS = 1024
+    PAGE_WORDS = 64 * 1024 / 4
 
     def reserve_session(words)
       @session_span ||= begin
