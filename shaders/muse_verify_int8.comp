@@ -65,18 +65,6 @@ void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
     uint blocks=p.cols/32, groups=blocks/8;
 
-    for(uint i=tid;i<256;i+=32*KSPLIT) layout_probe[i]=int32_t(i);
-    barrier();
-    bool expected;
-    {
-        MAT(int32_t,gl_MatrixUseAccumulator) index;
-        MAT(int8_t,gl_MatrixUseA) aindex;
-        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
-        bool ok=index.length()==8 && aindex.length()==16;
-        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
-        expected=subgroupAll(ok);
-    }
-
     uint row=lane%16, base;
     uint weight=weight_row(row,base), strip_row=weight%16, strip=base+weight/16*(blocks*66);
     // Lane l's factors are row l%16's; its code sums token l%16's.
@@ -130,10 +118,19 @@ void main() {
         }
     }
 
-    barrier();
+    for(uint i=tid;i<256;i+=32*KSPLIT) layout_probe[i]=int32_t(i);
     [[unroll]] for(uint i=0;i<8;i++) reduced[wave*256+(2*i+lane/16)*16+lane%16]=floatBitsToUint(acc[i]);
     barrier();
     if(wave!=0) return;
+    bool expected;
+    {
+        MAT(int32_t,gl_MatrixUseAccumulator) index;
+        MAT(int8_t,gl_MatrixUseA) aindex;
+        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8 && aindex.length()==16;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
+        expected=subgroupAll(ok);
+    }
 #ifndef SWIGLU
     if(p.stats!=0 && gl_WorkGroupID.x==0) for(uint i=lane;i<64*p.tokens;i+=32) w[p.stats+i]=0;
 #endif
