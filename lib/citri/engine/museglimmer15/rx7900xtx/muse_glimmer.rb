@@ -95,7 +95,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -189,7 +189,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -214,7 +214,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
     # its quantization.
-    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
+    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
 
     # A projection's path in prompt schedules: :verify_f16, :verify
     # (schedule_verify_projection), :partial, :tile (the generic tiles), or
@@ -232,7 +232,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise 'gate and up need the same format' unless [0, first].include?(second)
         return :verify if @batch.between?(2, 16)
         raise ArgumentError, "prompt batches must be at most 16 tokens or a multiple of 128, not #{@batch}" unless (@batch % 128).zero? && (rows % 128).zero?
-        return MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
+        return 'muse_matrix_int8'
       end
       # muse_verify_rows reads every compact format (gate and up sharing
       # one) for up to eight rows.
@@ -265,36 +265,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       stats_op if stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
     end
 
-    # RADV_ID: VK_DRIVER_ID_MESA_RADV. From Mesa 25.3, RADV runs shaders that
-    # use shared memory in CU mode (dd2f34c7772) instead of WGP mode.
-    RADV_ID = 3
-    CU_MODE_MESA = (25 << 22) | (3 << 12)
-
-    # Whether this process's Vulkan driver, which is the same for every AMD
-    # GPU it opens, runs prompt kernels in CU mode.
-    def self.cu_mode?
-      return @cu_mode unless @cu_mode.nil?
-      @cu_mode = begin
-        id, version = Compute.driver(nil)
-        id == RADV_ID && version >= CU_MODE_MESA
-      rescue ArgumentError, RuntimeError
-        false
-      end
-    end
-
-    # The int8 matrix kernel's rows per workgroup. In CU mode the 64-row tile
-    # with its staging options is faster, else the 128-row tile (Python
-    # prefill on an RX 7900 XTX, 64 against 128 rows: 879 against 1,308
-    # tokens/s on Mesa 25.2.8, 1,181 against 1,167 on 25.3.0, 1,192 against
-    # 1,171 on 26.2.4).
-    def self.matrix_rows = @matrix_rows ||= cu_mode? ? 64 : 128
-
-    # Whether prompt batches of more than 16 tokens build their sliding-window
-    # attention queries in registers too (the _short kernels, REGISTER_QUERIES), as #2
-    # does: in CU mode, prefill was 2.0% faster with them, and before 25.3,
-    # 1.1% slower (Mesa 26.2.4 and 25.2.8 on an RX 7900 XTX).
-    def self.register_queries? = cu_mode?
-
     # Projections of 128-token panels use matrix cores (int8 for Q4_K with
     # one scale per super-block, else FP16). Gate and up run as two products
     # whose rows are then combined.
@@ -323,9 +293,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         args = args.dup
         args[0] = expanded_codes(args[1], args[3])
       end
-      tile = shader == 'muse_matrix_int8_64' ? 64 : 128
+      # Rows and tokens of a workgroup (the fused kernels write 64 rows).
+      tile = shader == 'muse_matrix_int8' ? 64 : 128
       if second.zero?
-        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/128]
+        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/tile]
         @expanded_until = @prompt_dispatches.size
         return
       end
@@ -338,7 +309,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/(tile/2), @batch/128]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/tile]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
@@ -347,7 +318,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [[gate, args[4]], [up, args[5]]].each do |out, weight|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/128]
+        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/tile]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
@@ -507,13 +478,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if (@batch % 128).zero? && @weights.each_value.any? { |_, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !strips?(t) }
         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
       end
-      @gate_up_rows = {}
-      @swiglu_stats = {}
+      @gate_up_rows ||= {}
+      @swiglu_stats ||= {}
       @verify_peaks = {}
       # Attention partials outlive this schedule's preparation: schedules
       # with the same stride and slot count (the verification widths, all
-      # at sixteen slots) share them, as only one runs at a time. A buffer
-      # per width took 1.2 GiB more over the layer groups.
+      # at sixteen slots) share them, and narrower prompt tails reuse the
+      # wider prompt batch's buffer (keeping >16 separate from <=16 so
+      # verification stays out of prefill_span). A buffer per width took
+      # 1.2 GiB more over the layer groups.
       @prompt_partials ||= {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
@@ -521,10 +494,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           stride = prompt_partial_stride(args)
           slots = prompt_partial_slots(stride)
           @prompt_partials[[stride, slots]] ||= begin
-            buffer = reserve(stride * slots)
-            @strides[buffer] = stride
-            @partial_slots[buffer] = slots
-            buffer
+            reused = @batch > 16 && @prompt_partials.find { |(s, n), _| s == stride && n >= slots && n > 16 }&.last
+            reused || begin
+              buffer = reserve(stride * slots)
+              @strides[buffer] = stride
+              @partial_slots[buffer] = slots
+              buffer
+            end
           end
         elsif kernel >= KERNELS.size && !args[5].zero?
           # Only the buffers of the pair's path (projection_route).
@@ -553,12 +529,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
         heads_total = kvheads * repeat
         split = prompt_split(args)
-        kernel = ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel
-        # Short batches build the queries in registers.
-        # The drafter's 4-wave kernels keep #2's measured scope (8 waves).
-        # Prompt batches over a full cache use one kernel with every driver.
-        short = @batch <= 16 || (MuseGlimmer.register_queries? && prompt_attention_waves == 8 && !ring.zero?)
-        kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, [0, 0])
+        # Over a full cache, prompt batches and short ones have their own.
+        kernel = if !ring.zero? then prompt_attention_kernel
+                 elsif @batch <= 16 then 'muse_prompt_attention_full_short'
+                 else 'muse_prompt_attention_full'
+                 end
+        kernel = prompt_kernel(kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
         if @batch <= 16 || written_splits?(args)
@@ -570,7 +546,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
           params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *branch_words]
-          # Up to eight tokens, a short kernel's wave covers two query heads.
+          # Up to eight tokens, a wave covers two query heads.
           head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
           # Op 31 merges a head's few splits in one workgroup. Short batches
@@ -772,10 +748,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # What belongs to a session (the K/V and the rings) lies together, in whole
     # pages, so that it can be bound to other memory (SessionSlots): the words
-    # first...last. Its parts are 16-byte aligned.
+    # first...last. Its parts are 16-byte aligned. The page is that of sparse
+    # binding: 64 KiB in RADV since Mesa 26.2, 4 KiB before.
     attr_reader :session_span
     public :session_span
-    PAGE_WORDS = 1024
+    PAGE_WORDS = 64 * 1024 / 4
 
     def reserve_session(words)
       @session_span ||= begin

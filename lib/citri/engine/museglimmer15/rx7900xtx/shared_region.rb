@@ -14,8 +14,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # size, known once the first arena is placed.
     attr_reader :saved_bytes, :region, :bytes
 
-    # The sparse page that the estimate assumes (RADV's on RDNA3).
-    PAGE = 4096
+    # The sparse page that the estimate assumes (RADV's on RDNA3 since Mesa
+    # 26.2; 4 KiB before).
+    PAGE = 64 * 1024
 
     # The device memory a shared region adds to the arenas' own, which then
     # exclude the groups' shared ranges: the region less those ranges.

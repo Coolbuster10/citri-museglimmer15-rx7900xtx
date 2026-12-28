@@ -11,6 +11,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # positions past the window for that.
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
+    # Smaller prompt-batch tails recorded in the backbone; the head graph has 16 rows.
+    TAIL_MODES = {128=>26, 256=>27, 384=>28}.freeze
     # Moves the accepted rows of a verification that branched (muse_move_rows).
     MOVE_MODE = 5
     attr_reader :tap
@@ -149,9 +151,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def build_prompt_schedule
       widest = @batch
       @move_kernel = prompt_kernel('muse_move_rows') if @moves
+      @param_prefixes = {}
       super
-      @prefill_span = @last_prompt_span
+      prefill_first = @last_prompt_span.first
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
+      @tails = {}
+      TAIL_MODES.each_key do |width|
+        next if width >= widest
+        @batch = width
+        super
+        @tails[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+      end
+      @param_prefixes = nil
+      @prefill_span = [prefill_first, @words]
       @verify = {}
       WIDTH_MODES.each_key do |width|
         @batch = width
@@ -181,13 +193,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prefill_image_ranges
       first, last = @prefill_span
       zero = @zero.select { |offset, words| offset >= first && offset+words <= last }
-      [[@prompt_base*4, @prompt_params.bytesize]] + zero.map { |offset, words| [offset*4, words*4] }
+      params = ([[@prompt_base, @prompt_params]] + @tails.values).filter_map do |base, data, _|
+        [base*4, data.bytesize] unless data.empty?
+      end
+      params + zero.map { |offset, words| [offset*4, words*4] }
     end
     public :prefill_span, :prefill_ranges, :check_prefill_ranges, :prefill_image_ranges
 
-    def relocate_extra_schedules(resolve)
-      super
-      @verify.each_value do |schedule|
+    def relocate_extra_schedules(resolve, prefill: resolve)
+      super(resolve, prefill: prefill)
+      relocate_schedules(@verify, resolve)
+      relocate_schedules(@tails, prefill)
+    end
+
+    def relocate_schedules(schedules, resolve)
+      schedules.each_value do |schedule|
         schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
         schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
       end
@@ -195,13 +215,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def upload_extra_parameters(arena)
       super
-      @verify.each_value { |base, data, _| arena[base*4, data.bytesize] = data }
+      @verify.merge(@tails).each_value { |base, data, _| arena[base*4, data.bytesize] = data unless data.empty? }
     end
 
     def record_extra_schedules(ctx, previous, readback)
       super
-      @verify.each do |width, (_, _, dispatches)|
-        Compute.check(Compute.begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
+      @verify.merge(@tails).each do |width, (_, _, dispatches)|
+        mode = WIDTH_MODES.fetch(width) { TAIL_MODES.fetch(width) }
+        Compute.check(Compute.begin_extra(ctx, mode-2))
         record_prompt_rows(ctx, previous, width, dispatches)
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
@@ -327,11 +348,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Prompt batches of the full width, the last one padded by repeating
-    # its last position, which writes no K/V. With tails: true, a remainder
-    # shorter than TAIL_BATCH runs as verification-width rows (widest at a
-    # time, then the rest, padding nine to fifteen rows to sixteen) instead
-    # of a padded batch. Yields each run's position and token count before
-    # the next run replaces its features.
+    # its last position, which writes no K/V. With tails: true, a batched
+    # remainder takes the narrowest tail batch (TAIL_MODES) that covers it,
+    # and one shorter than TAIL_BATCH runs as verification-width rows (widest
+    # at a time, then the rest, padding nine to fifteen rows to sixteen).
+    # Yields each run's position and token count before the next run replaces
+    # its features.
     TAIL_BATCH = 64
     def prefill(ids, tails: false)
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
@@ -343,7 +365,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         n = [rest, batched ? @batch : short].min
         slice = ids.slice(offset, n)
         if batched
-          forward(slice, 1, false, pad: @batch)
+          width = tails && MuseVerifierGraph::TAIL_MODES.keys.find { |w| n <= w && w < @batch }
+          forward(slice, width ? MuseVerifierGraph::TAIL_MODES.fetch(width) : 1, false, pad: width || @batch)
         else
           width = n > 8 ? 16 : n
           forward(slice, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), false, pad: width)
@@ -497,8 +520,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         history = g.write_penalties(a, @sampling, @history, ids)
         @history = history unless @pending
       end
-      # Prompt batches (mode 1) take long enough to wait for asleep.
-      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode, mode != 1))
+      # Prompt batches take long enough to wait for asleep.
+      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode, pad <= 16))
       @position += ids.size
       return unless head
       g, _, a = @active.last
