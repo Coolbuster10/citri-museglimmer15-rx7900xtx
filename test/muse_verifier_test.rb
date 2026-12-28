@@ -64,9 +64,17 @@ class MuseVerifierTest < Minitest::Test
     probe = Probe.new(wide: true)
     probe.prefill(Array.new(12, 1), tails: false)
     assert_equal [[12, 1, 512]], probe.calls
+  end
 
-    probe = Probe.new(wide: true)
-    probe.prefill(Array.new(64, 1), tails: true)
-    assert_equal [[64, 1, 512]], probe.calls
+  def test_batched_tail_takes_the_narrowest_batch
+    { 64 => 128, 128 => 128, 129 => 256, 256 => 256, 257 => 384, 384 => 384, 385 => 512, 511 => 512 }.each do |n, width|
+      mode = M::MuseVerifierGraph::TAIL_MODES.fetch(width, 1)
+      probe = Probe.new
+      probe.prefill(Array.new(512 + n, 1), tails: true)
+      assert_equal [[512, 1, 512], [n, mode, width]], probe.calls
+    end
+    probe = Probe.new(batch: 256)
+    probe.prefill(Array.new(200, 1), tails: true)
+    assert_equal [[200, 1, 256]], probe.calls
   end
 end
