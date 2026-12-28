@@ -315,10 +315,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The sliding-window rings (and the groups' other state) at the current
     # position, as [states, nil] for the prompt cache.
-    def snapshot(slot: nil)
+    def snapshot(slot: nil) = begin_snapshot(slot: slot).call
+
+    # The state in staging, which stays until the next snapshot or rewind, and
+    # what copies it from there, on any thread.
+    def begin_snapshot(slot: nil)
       use(slot)
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
-      [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
+      states = @active[0...-1].map { |g, _, arena| [arena, g.state_ranges] }
+      -> { [states.flat_map { |arena, ranges| Compute.read_state(arena, ranges) }, nil] }
     end
 
     # Back to `position`, whose snapshot holds the rings there (nil resets

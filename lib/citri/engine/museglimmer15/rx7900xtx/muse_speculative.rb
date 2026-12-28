@@ -35,11 +35,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The K/V rings after the committed rows, including a deferred set, as
     # [ranges, nil] for the prompt cache.
-    def snapshot(slot: nil)
+    def snapshot(slot: nil) = begin_snapshot(slot: slot).call
+
+    # As the verifier's.
+    def begin_snapshot(slot: nil)
       @slots&.use(slot) if slot
       flush_injection
       Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
-      [Compute.read_state(@arena, @graph.state_ranges), nil]
+      arena, ranges = @arena, @graph.state_ranges
+      -> { [Compute.read_state(arena, ranges), nil] }
     end
 
     # Rings from a snapshot, or cleared (nil): a cleared drafter sees no

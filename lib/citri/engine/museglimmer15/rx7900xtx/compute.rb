@@ -28,8 +28,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       check(finish(ctx))
     end
 
+    # Other threads run while it copies.
     def self.read_state(arena, ranges)
-      ranges.map { |offset,words| arena[offset*4,words*4] }
+      ranges.map { |offset,words| arena.pointer(offset*4,words*4).read_unlocked(0,words*4) }
     end
 
     def self.write_state(arena, ranges, data)

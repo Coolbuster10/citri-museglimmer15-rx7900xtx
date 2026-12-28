@@ -192,6 +192,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @saved
     end
 
+    # Moving the drafter out uses its staging too, so without rings that stay,
+    # nothing may be left there.
+    def begin_snapshot(**slot)
+      return __getobj__.begin_snapshot(**slot) if @rings_stay
+      saved = snapshot(**slot)
+      -> { saved }
+    end
+
     def rewind(snapshot, **slot)
       snapshot = nil if snapshot&.last == :reset
       @deferred = nil
