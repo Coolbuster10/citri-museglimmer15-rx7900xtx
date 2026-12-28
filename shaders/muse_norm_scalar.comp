@@ -10,13 +10,13 @@
 // stream with the next norm's statistics (op 26), and the model's int8
 // quantization of the normalized sum (op 33). Without a branch it only
 // quantizes the residual operand (ops 26 and 33 of a projection input).
-// The reductions follow the generic ops' orders (32-lane block sums, then
-// a strided sum over blocks and decode.comp's 64-lane tree), so the results
-// are the same; this needs wave64. Thread t holds elements 1024k+t. The loops have no branches
-// (indices past the width read the last element and count for nothing), so
-// that each phase issues all of its loads at once.
-layout(local_size_x=1024) in;
+// Each of 256 threads reads four adjacent elements per 1024-element tile.
+// Reduce each group of four in pairs, then combine eight lanes per Q8 block.
+// The 64-lane reduction across blocks is unchanged. Each lane packs its
+// own four codes, including on the scalar load path for unaligned inputs.
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) readonly buffer QuadArena { uvec4 quads[]; };
 // branch, branch_weight: the projection output and its post-norm weight, or
 // 0; residual: the residual stream (or the vector to quantize); sum: the new
 // residual stream out, or 0; norm_weight: the next norm's weight, or 0 for
@@ -33,8 +33,17 @@ uint branch, residual, sum, qx;
 #define MAX_BLOCKS 256
 shared float block_sum[MAX_BLOCKS], block_peak[MAX_BLOCKS];
 
-float readf(uint at) { return uintBitsToFloat(w[at]); }
-// Round to FP16 precision with ties to even, as decode.comp's half_rtne.
+vec4 read4(uint base, uint off) {
+    uint at = base + off;
+    if ((base & 3u) == 0u) return uintBitsToFloat(quads[at >> 2]);
+    return vec4(uintBitsToFloat(w[at]), uintBitsToFloat(w[at+1]),
+                uintBitsToFloat(w[at+2]), uintBitsToFloat(w[at+3]));
+}
+void write4(uint base, uint off, vec4 val) {
+    uint at = base + off;
+    uvec4 bits = floatBitsToUint(val);
+    w[at] = bits.x; w[at+1] = bits.y; w[at+2] = bits.z; w[at+3] = bits.w;
+}
 float half_rtne(float v) {
     uint bits=floatBitsToUint(v);
     float n=uintBitsToFloat((bits+4095u+((bits>>13)&1u))&0xffffe000u);
@@ -42,11 +51,6 @@ float half_rtne(float v) {
     if(abs(v)<1.0/16384.0) n=roundEven(v*16777216.0)*(1.0/16777216.0);
     return n;
 }
-// The token's totals over the blocks' sums (and maxima), as op 12 and
-// op 33 reduce them: 64 lanes sum blocks lane, lane+64, ..., then decode.comp's
-// sum64 tree, which a wave64's XOR butterfly reproduces exactly (each step
-// adds the same two values). The first wave reduces; the others wait at the
-// barrier for its result.
 shared vec2 totals;
 vec2 reduce_blocks(uint blocks) {
     uint tid=gl_LocalInvocationIndex;
@@ -69,71 +73,79 @@ void main() {
     residual=p.residual+token*p.residual_stride;
     sum=p.sum+token*p.sum_stride;
     qx=p.qx+token*p.qx_stride;
-    // Without wave64 the trees would differ: poison the output.
     float poison=gl_SubgroupSize==64 ? 0.0 : uintBitsToFloat(0x7fc00000u);
-    bool head=tid%32==0;
-    // Every input loads first, the weights included: nothing here waits for
-    // another load or for a reduction.
-    float v[MAX_PARTS], x[MAX_PARTS], branch_weight[MAX_PARTS], weight[MAX_PARTS];
-    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) x[k]=readf(residual+min(1024*k+tid,p.width-1)), weight[k]=1.0;
-    if(p.norm_weight!=0) [[unroll]] for(uint k=0;k<MAX_PARTS;k++) weight[k]=readf(p.norm_weight+min(1024*k+tid,p.width-1));
-    if(p.branch!=0) [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
-        uint i=min(1024*k+tid,p.width-1);
-        v[k]=readf(branch+i);
-        branch_weight[k]=readf(p.branch_weight+i);
+    uint blk_lane=tid%8;
+    bool head=blk_lane==0;
+
+    vec4 v[MAX_PARTS], x[MAX_PARTS], bw[MAX_PARTS], wt[MAX_PARTS];
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+        uint off=1024*k+4*tid;
+        if(1024*k>=p.width) break;
+        uint c=min(off,p.width-4);
+        x[k]=read4(residual,c);
+        wt[k]=p.norm_weight!=0 ? read4(p.norm_weight,c) : vec4(1.0);
+        if(p.branch!=0) {
+            v[k]=read4(branch,c);
+            bw[k]=read4(p.branch_weight,c);
+        }
     }
     float inv=0;
     if(p.branch!=0) {
         [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
-            uint at=1024*k+tid;
-            float b=v[k];
-            float ss=subgroupClusteredAdd(b*b,32);
-            if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=0;
-            v[k]=b*branch_weight[k];
+            uint off=1024*k+4*tid;
+            if(1024*k>=p.width) break;
+            vec4 b=v[k];
+            precise vec4 b2=b*b;
+            precise float s4=(b2.x+b2.y)+(b2.z+b2.w);
+            float ss=subgroupClusteredAdd(s4,8);
+            if(head && off<p.width) { block_sum[off/32]=ss; block_peak[off/32]=0; }
+            v[k]=b*bw[k];
         }
         barrier();
-        inv=inversesqrt(reduce_blocks(blocks).x/float(p.width)+uintBitsToFloat(p.post_eps));
+        inv=inversesqrt(fma(reduce_blocks(blocks).x,1.0/float(p.width),uintBitsToFloat(p.post_eps)));
     }
     [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
-        uint at=1024*k+tid;
-        float y=x[k];
-        if(p.branch!=0) y+=v[k]*inv;
+        uint off=1024*k+4*tid;
+        if(1024*k>=p.width) break;
+        vec4 y=x[k];
+        if(p.branch!=0) y=fma(v[k],vec4(inv),y);
         v[k]=y;
-        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*weight[k]),32);
-        if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=peak;
+        precise vec4 y2=y*y;
+        vec4 aw=abs(y*wt[k]);
+        precise float s4=(y2.x+y2.y)+(y2.z+y2.w);
+        float ss=subgroupClusteredAdd(s4,8);
+        float pk=subgroupClusteredMax(max(max(aw.x,aw.y),max(aw.z,aw.w)),8);
+        if(head && off<p.width) { block_sum[off/32]=ss; block_peak[off/32]=pk; }
     }
     barrier();
-    // Without qx, the unit is a residual addition: it writes the sum only.
     if(p.qx==0) {
         [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
-            uint i=1024*k+tid;
-            if(i<p.width) w[sum+i]=floatBitsToUint(v[k]);
+            uint off=1024*k+4*tid;
+            if(off>=p.width) break;
+            write4(sum,off,v[k]);
         }
         return;
     }
     vec2 stats=reduce_blocks(blocks);
-    float inverse=p.eps!=0 ? inversesqrt(stats.x/float(p.width)+uintBitsToFloat(p.eps)) : 1.0;
+    float inverse=p.eps!=0 ? inversesqrt(fma(stats.x,1.0/float(p.width),uintBitsToFloat(p.eps))) : 1.0;
     float scale=half_rtne(max(inverse*stats.y/127.0,1.0/16777216.0))+poison;
-    uint lane=tid%32;
     [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
-        uint i=1024*k+tid;
-        // Whole Q8 blocks of 32 threads leave together.
-        if(i>=p.width) break;
-        if(p.sum!=0) w[sum+i]=floatBitsToUint(v[k]);
-        float y=v[k]*weight[k]*inverse;
-        int code=clamp(int(roundEven(y/scale)),-127,127);
-        int total=subgroupClusteredAdd(code,32);
-        uint bits=uint(code)&255u;
-        uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+        uint off=1024*k+4*tid;
+        if(off>=p.width) break;
+        if(p.sum!=0) write4(sum,off,v[k]);
+        vec4 y=v[k]*wt[k]*inverse;
+        ivec4 code=clamp(ivec4(roundEven(y/scale)),-127,127);
+        int total=subgroupClusteredAdd((code.x+code.y)+(code.z+code.w),8);
+        uint packed=(uint(code.x)&255u)|((uint(code.y)&255u)<<8)|((uint(code.z)&255u)<<16)|((uint(code.w)&255u)<<24);
         if(p.packed!=0) {
-            uint group=p.qx+(i/256)*72*p.packed;
-            if(i==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale);
-            if(lane==0) w[group+64*p.packed+8*token+(i/32)%8]=uint(total);
-            if(lane%4==0) w[group+((i%256)/16)*4*p.packed+4*token+(lane/4)%4]=packed;
+            uint group=p.qx+(off/256)*72*p.packed;
+            if(off==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale);
+            if(head) w[group+64*p.packed+8*token+(off/32)%8]=uint(total);
+            w[group+((off%256)/16)*4*p.packed+4*token+(off/4)%4]=packed;
         } else {
-            uint q=qx+(i/32)*10;
-            if(lane==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
-            if(lane%4==0) w[q+1+lane/4]=packed;
+            uint q=qx+(off/32)*10;
+            if(head) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
+            w[q+1+blk_lane]=packed;
         }
     }
 }
