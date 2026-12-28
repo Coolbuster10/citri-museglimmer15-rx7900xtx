@@ -158,7 +158,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         emitted += 1
         emitted < limit
       end
-      pace = DFlash2::Pace.new
+      pace = DFlash2::Pace.new(v.integrated? ? DFlash2::INTEGRATED_COSTS : DFlash2::RX7900XTX_COSTS)
       live = emit.call(anchor)
       while live
         sampling = sampling.after_token(anchor)

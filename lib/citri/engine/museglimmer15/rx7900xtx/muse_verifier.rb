@@ -439,6 +439,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Keeps the last verification's first count rows, or the rows of an array,
     # which starts with the anchor's and follows a branch. Those rows' K/V and
     # features then lie as a run of theirs alone would have left them.
+    def integrated? = Compute.integrated?(@chain.first)
+
     def commit(rows)
       rows = (0...rows).to_a if rows.is_a?(Integer)
       position, ids = @pending

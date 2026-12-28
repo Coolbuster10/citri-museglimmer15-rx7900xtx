@@ -108,23 +108,28 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       adaptive ? proposals.first(adaptive.choose(confidences,min_survival)) : proposals
     end
 
-    # What a round costs in ms, by context length, on the RX 7900 XTX: the
-    # drafter's run, the scoring of the block's other eight rows, and the
-    # verification of eight or sixteen rows, whose sliding layers read more
-    # until their window is full. Computed, not timed, so that the same request
-    # makes the same rounds.
-    DRAFT_MS = 3.55
-    REST_MS = 1.0
+    # What a round costs in ms, by context length: the drafter's run, the
+    # scoring of the block's other eight rows, and the verification of eight or
+    # sixteen rows, whose sliding layers read more until their window is full
+    # (base, full layers, sliding layers). Computed, not timed, so that the same
+    # request makes the same rounds.
     WINDOW = 2048
-    def self.verify_ms(position,wide)
-      base,full,sliding = wide ? [19.97,53.8e-6,295e-6] : [19.77,25.4e-6,160e-6]
-      base+full*position+sliding*[position,WINDOW].min
+    Costs = Struct.new(:draft,:rest,:eight,:sixteen,:start) do
+      def verify(position,wide)
+        base,full,sliding = wide ? sixteen : eight
+        base+full*position+sliding*[position,WINDOW].min
+      end
     end
+    RX7900XTX_COSTS = Costs.new(3.55,1.0,[19.77,25.4e-6,160e-6],[19.97,53.8e-6,295e-6],20.0).freeze
+    # A Radeon 880M with a mixed IQ1 to IQ4 target and a Q4_K drafter. The
+    # context's share is the RX 7900 XTX's by the ratio of memory speeds.
+    INTEGRATED_COSTS = Costs.new(57.0,12.0,[208.0,280e-6,1.8e-3],[245.0,590e-6,3.2e-3],265.0).freeze
 
     # The tokens a millisecond has brought so far in a reply, as if it had
-    # begun with three tokens in 20 ms.
+    # begun with three tokens in a round's time.
     class Pace
-      def initialize = (@tokens, @ms = 3.0, 20.0)
+      attr_reader :costs
+      def initialize(costs = RX7900XTX_COSTS) = (@costs, @tokens, @ms = costs, 3.0, costs.start)
       def per_ms = @tokens/@ms
       def add(tokens,ms) = (@tokens += tokens; @ms += ms)
     end
@@ -162,15 +167,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       room = width > 8 ? 15 : 7
       nodes = grow(raw,room,temperature,known = {})
       ids = 7
-      ms = DRAFT_MS+verify_ms(position,false)
+      costs = pace.costs
+      ms = costs.draft+costs.verify(position,false)
       if room > 7
-        extra = verify_ms(position,true)-verify_ms(position,false)
+        extra = costs.verify(position,true)-costs.verify(position,false)
         branches = nodes.drop(7).sum(&:first)-extra*pace.per_ms
         seven = nodes.first(7)
-        deeper = seven.size == 7 && seven.each_with_index.all? { |n,i| n[2] == i } ? seven.last.first*REST_TOKENS-(extra+REST_MS)*pace.per_ms : 0.0
+        deeper = seven.size == 7 && seven.each_with_index.all? { |n,i| n[2] == i } ? seven.last.first*REST_TOKENS-(extra+costs.rest)*pace.per_ms : 0.0
         if deeper > 0 && deeper > branches
           nodes = grow(raw+handle.rest_lattice,room,temperature,known)
-          ids, ms = 15, ms+extra+REST_MS
+          ids, ms = 15, ms+extra+costs.rest
         elsif branches > 0
           ids, ms = 15, ms+extra
         end
