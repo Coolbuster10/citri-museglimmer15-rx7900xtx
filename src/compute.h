@@ -26,6 +26,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
 uint32_t citri_mapped_bytes(Compute *c);
 void *citri_mapped(Compute *c);
 const char *citri_device_name(Compute *c);
+int citri_integrated(Compute *c);
 void citri_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
 void citri_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citri_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
@@ -39,6 +40,8 @@ void *citri_transfer_address(Compute *c,uint64_t offset,uint32_t bytes);
 void citri_input(Compute *c, uint64_t offset, uint32_t bytes);
 void citri_inputs(Compute *c, const uint64_t *offsets, const uint32_t *bytes, unsigned n);
 void citri_output(Compute *c, uint64_t offset, uint32_t bytes);
+int citri_time_segments(Compute *c);
+int citri_split(Compute *c);
 int citri_finish(Compute *c);
 int citri_run(Compute *c);
 int citri_last_times(Compute *c, double *ms, uint32_t capacity);

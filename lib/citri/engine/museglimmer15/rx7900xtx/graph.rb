@@ -121,6 +121,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @ctx = ctx
         shared.each_with_index { |source, i| Compute.check(Compute.bind_shared_buffer(ctx, 1+i, source)) }
         name = Compute.device_name(ctx).to_s
+        @segmented = resident && Compute.integrated?(ctx)
+        Compute.check(Compute.time_segments(ctx)) if @segmented
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
         paths.each_with_index do |path,i|
@@ -258,8 +260,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       inputs.unshift([@input*4, width*input_width*4]) unless previous
       Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
-      dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
+      joined = 0
+      dispatches.each_with_index do |(kernel,params,groups,n,independent),i|
+        record_grid(ctx,kernel,params,groups,n,independent)
+        next if independent
+        # A joined dispatch ends with a barrier: a place where a segment can end.
+        joined += 1
+        Compute.check(Compute.split(ctx)) if @segmented && width > 1 && (joined % segment_dispatches(width)).zero? && i+1 < dispatches.size
+      end
     end
+
+    # Joined dispatches per segment of an integrated GPU's schedules: a GPU job
+    # packs whole segments (see run_sequence in compute.c), so they stay well
+    # below its budget. Verification widths take one segment per group.
+    def segment_dispatches(width) = width > 16 ? 8 : 1 << 30
 
     # An independent dispatch has no barrier of its own: the next dispatch
     # does not read its output, and that dispatch's barrier covers both.

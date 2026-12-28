@@ -105,7 +105,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super(capacity, **options)
       @resident_sessions = gpu_sessions
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
-      @draft_model = GGUF.new(draft) if draft
+      @draft_model = GGUF.new(draft, recode: model.recode?) if draft
       @share_drafter = share_drafter && !!draft
       @build = build
     end

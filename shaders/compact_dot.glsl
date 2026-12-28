@@ -6,7 +6,7 @@
 // Blocks are 16-bit aligned even when their size is not a multiple of four.
 const uint G_Q8=8, G_Q2=10, G_Q3=11, G_Q4=12, G_Q5=13, G_Q6=14;
 const uint G_IQ2XXS=16, G_IQ2XS=17, G_IQ3XXS=18, G_IQ1S=19;
-const uint G_IQ3S=21, G_IQ2S=22, G_IQ4XS=23, G_IQ1M=29;
+const uint G_IQ3S=21, G_IQ2S=22, G_IQ4XS=23, G_IQ1M=29, G_Q20=42;
 
 uint gg_byte(uint base,uint off) { return (WEIGHT_DATA[base+off/4]>>(8*(off%4)))&255; }
 uint gg_half(uint base,uint off) { return (WEIGHT_DATA[base+off/4]>>(8*(off%4)))&65535; }
@@ -112,7 +112,23 @@ uint iq4_levels(uint nibbles) {
     return levels;
 }
 
+// Q2_0: 64 weights of two bits (0 to 3 for -1 to 2) after their binary16 scale.
+void load_q2_0(uint base,uint idx,out QuantBlock block) {
+    uint b=(idx/2)*18;
+    block.d=unpackHalf2x16(gg_half(base,b)).x;
+    [[unroll]] for(uint h=0;h<2;h++) {
+        uint bits=gg_word(base,b+2+8*(idx%2)+4*h);
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint v=(bits>>(8*j))&255;
+            v=(v|(v<<12))&0x000f000fu;
+            v=(v|(v<<6))&0x03030303u;
+            block.codes[4*h+j]=((v|0x80808080u)-0x01010101u)^0x80808080u;
+        }
+    }
+}
+
 void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
+    if(fmt==G_Q20) { load_q2_0(base,idx,block); return; }
     if(fmt==G_IQ1M || fmt==G_IQ1S) { load_iq1(base,fmt,idx,block); return; }
     if(fmt>=G_IQ2XXS && fmt!=G_IQ4XS) { load_grid(base,fmt,idx,block); return; }
     if(fmt==G_Q8) {
@@ -190,7 +206,7 @@ void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
 
 float finish_quant_dot(QuantBlock block,uint fmt,float scale,ivec2 sums,ivec2 xsums,int activation_sum) {
     int total=sums.x+sums.y;
-    if(fmt==G_Q8 || fmt==G_IQ4XS) return scale*block.d*float(total);
+    if(fmt==G_Q8 || fmt==G_IQ4XS || fmt==G_Q20) return scale*block.d*float(total);
     if(fmt==G_Q4 || fmt==G_Q5) return scale*dot(block.factors,vec2(total,activation_sum));
     if(fmt==G_IQ3S) return block.d*scale*block.factors.x*float(total);
     if(fmt==G_IQ3XXS) return block.d*scale*block.factors.x*0.5*float(total);

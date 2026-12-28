@@ -8,7 +8,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     class RecodeError < ArgumentError
       def initialize(path, tensor, reason)
         super("#{tensor.name} of #{path} cannot be recoded: #{reason}. The faster Q4_K kernels need one scale per 256 weights; " \
-              '--disable-recode runs a main model without them (drafters must be recodable)')
+              '--disable-recode runs the model and its drafter without them')
       end
     end
 

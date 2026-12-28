@@ -31,7 +31,7 @@ typedef struct {
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32, sparse;
+    int owns_device, profile_mode, recording_mode, wave32, sparse, integrated;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -69,6 +69,15 @@ struct Compute {
     VkDescriptorSet set;
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
+    // On integrated GPUs, schedules (mode 1 and the extra slots) continue in more
+    // command buffers ("segments"), whose measured times let a submission pack them
+    // into short GPU jobs.
+    VkCommandBuffer *more[1 + EXTRA_COMMANDS];
+    uint32_t more_count[1 + EXTRA_COMMANDS];
+    VkQueryPool segment_timers;
+    uint32_t segment_queries, open_segment;
+    uint32_t *segment_query[1 + EXTRA_COMMANDS];   // first query of segment k, plus one
+    float *segment_ms[1 + EXTRA_COMMANDS];         // last duration, 0 = unmeasured
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
@@ -82,6 +91,7 @@ void citri_free(Compute *c) {
         vkDeviceWaitIdle(c->device);
         vkDestroyFence(c->device, c->done, NULL);
         vkDestroyQueryPool(c->device, c->timers, NULL);
+        vkDestroyQueryPool(c->device, c->segment_timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
         for (uint32_t i = 0; i < c->pipeline_count; ++i)
@@ -104,6 +114,9 @@ void citri_free(Compute *c) {
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
+    for (uint32_t i = 0; i < 1 + EXTRA_COMMANDS; ++i) {
+        free(c->more[i]); free(c->segment_query[i]); free(c->segment_ms[i]);
+    }
     free(c->spans);
     free(c->image_copies);
     free(c->placements);
@@ -190,6 +203,7 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
     for (uint32_t j=0;j<mem.memoryTypeCount;j++) {
         VkMemoryPropertyFlags properties=mem.memoryTypes[j].propertyFlags;
         if (!(req.memoryTypeBits & (1u<<j)) || (properties & flags)!=flags) continue;
+        if (mem.memoryHeaps[mem.memoryTypes[j].heapIndex].size < req.size) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
         int score=2*cached + !local;
@@ -207,11 +221,26 @@ fail:
     return rc;
 }
 
+/* A device-local memory type whose heap can hold size. Integrated GPUs may report
+ * only a small carve-out as device-local while they read all of system memory at
+ * the same speed: they then take any type whose heap is large enough. */
+static uint32_t pick_local(Compute *c, uint32_t bits, VkDeviceSize size) {
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    for (int any = 0; any <= c->integrated; ++any)
+        for (uint32_t j = 0; j < mem.memoryTypeCount; ++j)
+            if ((bits & (1u << j)) && mem.memoryHeaps[mem.memoryTypes[j].heapIndex].size >= size &&
+                (any || (mem.memoryTypes[j].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) return j;
+    return VK_MAX_MEMORY_TYPES;
+}
+
 /* Citri's matrix kernels are written for the RDNA3 fragment layout (RDNA4
  * lays fragments out differently, #5). Product names identify RDNA3 under any
- * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
+ * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs).
+ * The integrated RDNA3.5 GPUs of Ryzen AI 300 laptops share the layout: RADV names
+ * them STRIX (Radeon 880M, 890M) and KRACKAN (860M, 840M). */
 static int rdna3(const VkPhysicalDeviceProperties *props) {
-    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11", "STRIX", "KRACKAN"};
     if (props->vendorID != 0x1002) return 0;
     for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
         if (strstr(props->deviceName, names[i])) return 1;
@@ -278,7 +307,9 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
         VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
         vkGetPhysicalDeviceMemoryProperties2(gpu, &mem);
         for (uint32_t h = 0; h < mem.memoryProperties.memoryHeapCount; ++h) {
-            if (!(mem.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            // See pick_local: any heap serves an integrated GPU.
+            if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+                !(mem.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
             VkDeviceSize limit = budget.heapBudget[h] ? budget.heapBudget[h] : mem.memoryProperties.memoryHeaps[h].size;
             VkDeviceSize left = limit > budget.heapUsage[h] ? limit - budget.heapUsage[h] : 0;
             if (left > *bytes) *bytes = left;
@@ -305,6 +336,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         c->device = parent->device;
         c->wave32 = parent->wave32;
         c->sparse = parent->sparse;
+        c->integrated = parent->integrated;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timestamp_ns > 0;
@@ -319,12 +351,21 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         c->gpu = gpu;
         uint32_t n = 0;
         memcpy(c->name, props.deviceName, sizeof(c->name));
+        c->integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
         VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
         if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
         while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
+        // Integrated GPUs draw the desktop too: a compute-only queue is a hardware ring of
+        // its own, so that the compositor's work does not wait behind whole prompt batches.
+        // CITRI_QUEUE=graphics keeps the first queue.
+        const char *queue_choice = getenv("CITRI_QUEUE");
+        if (c->integrated && !(queue_choice && !strcmp(queue_choice, "graphics")))
+            for (uint32_t f = 0; f < n; ++f)
+                if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                    families[f].timestampValidBits == 64) { family = f; break; }
         timestamps = family < n && families[family].timestampValidBits == 64;
         int sparse_queue = family < n && (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
         free(families);
@@ -413,13 +454,9 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
                 .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->workspace));
             VkMemoryRequirements req;
-            VkPhysicalDeviceMemoryProperties mem;
             vkGetBufferMemoryRequirements(c->device, c->workspace, &req);
-            vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-            uint32_t i = 0;
-            while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-                   !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
-            if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+            uint32_t i = pick_local(c, req.memoryTypeBits, req.size);
+            if (i == VK_MAX_MEMORY_TYPES) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
             CHECK(check_budget(c, i, req.size));
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->workspace_memory));
@@ -465,6 +502,7 @@ fail:
 uint32_t citri_mapped_bytes(Compute *c) { return c->mapped_bytes; }
 void *citri_mapped(Compute *c) { return c->mapped; }
 const char *citri_device_name(Compute *c) { return c->name; }
+int citri_integrated(Compute *c) { return c->integrated; }
 
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -583,12 +621,8 @@ static int allocate_local(Compute *c) {
         free(binds);
         return rc;
     }
-    VkPhysicalDeviceMemoryProperties mem;
-    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-    uint32_t i = 0;
-    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
-    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    uint32_t i = pick_local(c, req.memoryTypeBits, req.size);
+    if (i == VK_MAX_MEMORY_TYPES) return VK_ERROR_FEATURE_NOT_PRESENT;
     CHECK(check_budget(c, i, req.size));
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size, .memoryTypeIndex = i};
@@ -617,12 +651,8 @@ int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out) {
         vkGetBufferMemoryRequirements(c->device, probe[k], &req[k]);
         vkDestroyBuffer(c->device, probe[k], NULL);
     }
-    VkPhysicalDeviceMemoryProperties mem;
-    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-    uint32_t bits = req[0].memoryTypeBits & req[1].memoryTypeBits, i = 0;
-    while (i < mem.memoryTypeCount && (!(bits & (1u << i)) ||
-           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
-    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    uint32_t i = pick_local(c, req[0].memoryTypeBits & req[1].memoryTypeBits, bytes);
+    if (i == VK_MAX_MEMORY_TYPES) return VK_ERROR_FEATURE_NOT_PRESENT;
     if ((rc = check_budget(c, i, bytes)) != VK_SUCCESS) return rc;
     CitriRegion *r = calloc(1, sizeof(*r));
     if (!r) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -770,12 +800,8 @@ int citri_side_create(Compute *c, uint64_t bytes) {
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->side));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, c->side, &req);
-    VkPhysicalDeviceMemoryProperties mem;
-    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
-    uint32_t i = 0;
-    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
-           !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
-    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    uint32_t i = pick_local(c, req.memoryTypeBits, req.size);
+    if (i == VK_MAX_MEMORY_TYPES) return VK_ERROR_FEATURE_NOT_PRESENT;
     CHECK(check_budget(c, i, req.size));
     VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = i};
     CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->side_memory));
@@ -1056,8 +1082,68 @@ void citri_output(Compute *c, uint64_t offset, uint32_t bytes) {
                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 }
 
+#define SEGMENT_QUERIES 16384
+// Time every segment recorded from now on.
+int citri_time_segments(Compute *c) {
+    if (c->segment_timers || !c->timestamp_ns) return VK_SUCCESS;
+    VkQueryPoolCreateInfo qp = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SEGMENT_QUERIES};
+    return vkCreateQueryPool(c->device, &qp, NULL, &c->segment_timers);
+}
+
+static void start_segment(Compute *c) {
+    if (!c->segment_timers || c->recording_mode < 1 || c->segment_queries + 2 > SEGMENT_QUERIES) return;
+    uint32_t slot = (uint32_t)c->recording_mode - 1, k = c->more_count[slot];
+    uint32_t *queries = realloc(c->segment_query[slot], (k + 1) * sizeof(*queries));
+    if (queries) c->segment_query[slot] = queries;
+    float *ms = realloc(c->segment_ms[slot], (k + 1) * sizeof(*ms));
+    if (ms) c->segment_ms[slot] = ms;
+    if (!queries || !ms) return;
+    uint32_t q = c->segment_queries;
+    c->segment_queries += 2;
+    queries[k] = q + 1;
+    ms[k] = 0;
+    vkCmdResetQueryPool(c->cmd, c->segment_timers, q, 2);
+    vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->segment_timers, q);
+    c->open_segment = q + 1;
+}
+
+static void end_segment(Compute *c) {
+    if (!c->open_segment) return;
+    vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->segment_timers, c->open_segment);
+    c->open_segment = 0;
+}
+
+// End the current segment of the schedule being recorded and continue it in a new
+// command buffer. Barriers order commands across the command buffers and submissions
+// of a queue; a full one starts the segment.
+int citri_split(Compute *c) {
+    if (c->recording_mode < 1) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t slot = (uint32_t)c->recording_mode - 1;
+    end_segment(c);
+    VkResult rc = vkEndCommandBuffer(c->cmd);
+    if (rc != VK_SUCCESS) return rc;
+    VkCommandBuffer *grown = realloc(c->more[slot], (c->more_count[slot] + 1) * sizeof(*grown));
+    if (!grown) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    c->more[slot] = grown;
+    VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    rc = vkAllocateCommandBuffers(c->device, &ca, &grown[c->more_count[slot]]);
+    if (rc != VK_SUCCESS) return rc;
+    c->cmd = grown[c->more_count[slot]++];
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    rc = vkBeginCommandBuffer(c->cmd, &begin);
+    if (rc == VK_SUCCESS) {
+        memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        start_segment(c);
+    }
+    return rc;
+}
+
 int citri_finish(Compute *c) {
     if (c->invalid_transfer) return VK_ERROR_INITIALIZATION_FAILED;
+    end_segment(c);
     barrier(c, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     return vkEndCommandBuffer(c->cmd);
 }
@@ -1141,6 +1227,7 @@ int citri_begin_prompt(Compute *c) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == 1 && c->timers) vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS) start_segment(c);
     return rc;
 }
 
@@ -1159,6 +1246,7 @@ int citri_begin_extra(Compute *c, unsigned slot) {
     rc = vkBeginCommandBuffer(c->cmd, &begin);
     if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    if (rc == VK_SUCCESS) start_segment(c);
     return rc;
 }
 
@@ -1205,28 +1293,95 @@ static VkResult wait_run(Compute *c, int poll) {
     return vkWaitForFences(c->device, 1, &c->done, VK_TRUE, UINT64_MAX);
 }
 
+// The longest GPU job, in ms, that a submission makes on an integrated GPU: the
+// desktop waits for a job to end, and amdgpu resets the GPU when one runs over its
+// timeout (2 s). CITRI_JOB_MS overrides it; 0 submits each run as one job.
+static double job_budget(const Compute *c) {
+    static double budget = -1;
+    if (budget < 0) { const char *e = getenv("CITRI_JOB_MS"); budget = e && *e ? atof(e) : 150; }
+    return c->integrated ? budget : 0;
+}
+
+typedef struct { VkCommandBuffer cmd; Compute *owner; uint32_t mode, segment; } Piece;
+
+static double piece_ms(const Piece *p) {
+    if (p->mode < 1) return 0;
+    const float *ms = p->owner->segment_ms[p->mode-1];
+    return ms ? ms[p->segment] : 0;
+}
+
+static void measure_piece(const Piece *p) {
+    if (p->mode < 1) return;
+    Compute *c = p->owner;
+    const uint32_t *query = c->segment_query[p->mode-1];
+    uint64_t ticks[2];
+    if (!query || !query[p->segment]) return;
+    if (vkGetQueryPoolResults(c->device, c->segment_timers, query[p->segment] - 1, 2, sizeof(ticks), ticks,
+                              sizeof(*ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || ticks[1] < ticks[0]) return;
+    c->segment_ms[p->mode-1][p->segment] = (float)((ticks[1] - ticks[0]) * (double)c->timestamp_ns / 1e6);
+}
+
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
+// With a job budget, segments of known duration are packed into jobs of up to
+// that many ms, and others go alone. Each job is a vkQueueSubmit call of its own
+// (Mesa may merge the VkSubmitInfos of one call).
 static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int poll) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
-    VkCommandBuffer cmds[n * count];
-    uint32_t total = 0;
+    uint32_t capacity = 0, total = 0;
     for (uint32_t s = 0; s < n; ++s) {
         uint32_t length = steps[2*s], mode = steps[2*s+1];
         if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t i = 0; i < length; ++i) capacity += 1 + (mode ? groups[i]->more_count[mode-1] : 0);
+    }
+    Piece *pieces = malloc(capacity * sizeof(*pieces));
+    VkCommandBuffer *cmds = malloc(capacity * sizeof(*cmds));
+    VkResult rc = pieces && cmds ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t s = 0; rc == VK_SUCCESS && s < n; ++s) {
+        uint32_t length = steps[2*s], mode = steps[2*s+1];
         for (uint32_t i = 0; i < length; ++i) {
             Compute *c = groups[i];
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
                                   mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
-            if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
-            cmds[total++] = cmd;
+            if (!cmd) { rc = VK_ERROR_INITIALIZATION_FAILED; break; }
+            pieces[total++] = (Piece){cmd, c, mode, 0};
+            for (uint32_t k = 0; mode && k < c->more_count[mode-1]; ++k)
+                pieces[total++] = (Piece){c->more[mode-1][k], c, mode, k + 1};
         }
     }
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
     Compute *c = groups[0];
-    VkResult rc = vkResetFences(c->device, 1, &c->done);
-    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, c->done);
-    return rc == VK_SUCCESS ? wait_run(c, poll) : rc;
+    double budget = job_budget(c);
+    if (rc == VK_SUCCESS) {
+        for (uint32_t i = 0; i < total; ++i) cmds[i] = pieces[i].cmd;
+        rc = vkResetFences(c->device, 1, &c->done);
+    }
+    int submitted = 0;
+    for (uint32_t start = 0; rc == VK_SUCCESS && start < total;) {
+        uint32_t end = start + 1;
+        if (budget <= 0) end = total;
+        else {
+            // The single-token schedule (mode 0) has no segments: a whole step
+            // reads the weights once, which stays within the budget.
+            double sum = piece_ms(&pieces[start]);
+            int step = pieces[start].mode == 0;
+            while (end < total) {
+                double next = piece_ms(&pieces[end]);
+                if (step ? pieces[end].mode != 0 : sum <= 0 || next <= 0 || sum + next > budget) break;
+                sum += next;
+                ++end;
+            }
+        }
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = end - start, .pCommandBuffers = cmds + start};
+        rc = vkQueueSubmit(c->queue, 1, &submit, end == total ? c->done : VK_NULL_HANDLE);
+        if (rc == VK_SUCCESS) submitted = end == total ? 2 : 1;
+        start = end;
+    }
+    if (submitted == 2) rc = wait_run(c, poll);
+    else if (submitted) vkQueueWaitIdle(c->queue); // earlier jobs of a failed run
+    if (rc == VK_SUCCESS && budget > 0) for (uint32_t i = 0; i < total; ++i) measure_piece(&pieces[i]);
+    free(pieces);
+    free(cmds);
+    return rc;
 }
 
 int citri_run_chain(Compute **groups, uint32_t count, int mode, int poll) {

@@ -11,7 +11,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def self.valid_options
     {
       '-m, --model SPEC' => "#{Models::DEFAULT} or unsloth:UD-QUANT (#{Models::UNSLOTH_QUANTS.join(', ')}), downloaded from the Hugging Face Hub, or a local GGUF (default #{Models::DEFAULT})",
-      '--disable-recode' => 'Run a main model whose Q4_K matrices cannot be recoded for the faster kernels (default: the preset\'s)',
+      '--disable-recode' => 'Run a model or drafter whose Q4_K matrices cannot be recoded for the faster kernels (default: the preset\'s)',
       '--context-size N' => 'Context capacity in tokens (default 262144, or less to fit in GPU memory)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
@@ -121,7 +121,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # when the drafter shares GPU memory or the context is smaller than asked,
   # and the number of sessions that the GPU holds.
   def plan_memory(draft, gpu_index, requested, explicit, share_drafter, gpu_sessions)
-    draft_model = GGUF.new(draft) if draft
+    draft_model = GGUF.new(draft, recode: @model.recode?) if draft
     available = Compute.vram_available(gpu_index)
     build, how = MusePromptCache.plan(@model, draft_model, requested, explicit: explicit, available: available)
     if share_drafter && !build.share

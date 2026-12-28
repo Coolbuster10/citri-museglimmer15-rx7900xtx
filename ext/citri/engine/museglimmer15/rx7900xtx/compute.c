@@ -190,6 +190,18 @@ static VALUE r_device_name(VALUE self, VALUE ctx) {
     return rb_str_new_cstr(citri_device_name(gpu(ctx)));
 }
 
+static VALUE r_integrated(VALUE self, VALUE ctx) {
+    return citri_integrated(gpu(ctx)) ? Qtrue : Qfalse;
+}
+
+static VALUE r_time_segments(VALUE self, VALUE ctx) {
+    return INT2NUM(citri_time_segments(gpu(ctx)));
+}
+
+static VALUE r_split(VALUE self, VALUE ctx) {
+    return INT2NUM(citri_split(gpu(ctx)));
+}
+
 static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
     return UINT2NUM(citri_host_table_offset(gpu(ctx)));
 }
@@ -476,6 +488,9 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
+    rb_define_singleton_method(mod, "integrated?", r_integrated, 1);
+    rb_define_singleton_method(mod, "time_segments", r_time_segments, 1);
+    rb_define_singleton_method(mod, "split", r_split, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
