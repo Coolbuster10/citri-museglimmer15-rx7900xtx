@@ -15,6 +15,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Host checkpoints use compact staging. Absolute-position target KV stays on the GPU.
     SAVE_STATE = 22
     LOAD_STATE = 23
+    CLEAR_STATE = 24 # zeros, without staging
 
     def self.record_state_transfers(ctx, ranges)
       [[SAVE_STATE,:output],[LOAD_STATE,:input]].each do |mode,method|
@@ -22,6 +23,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         ranges.each { |offset,words| public_send(method,ctx,offset*4,words*4) }
         check(finish(ctx))
       end
+      check(begin_extra(ctx, CLEAR_STATE-2))
+      clear(ctx, ranges.flat_map { |offset,words| [offset*4,words*4] }.pack('Q*'), ranges.size)
+      check(finish(ctx))
     end
 
     def self.read_state(arena, ranges)
@@ -30,7 +34,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def self.write_state(arena, ranges, data)
       ranges.each_with_index do |(offset,words),i|
-        arena[offset*4,words*4] = data ? data.fetch(i) : "\0" * (words*4)
+        arena[offset*4,words*4] = data.fetch(i)
       end
     end
 

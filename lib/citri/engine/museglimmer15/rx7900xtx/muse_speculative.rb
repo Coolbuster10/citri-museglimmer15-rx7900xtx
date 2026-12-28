@@ -47,8 +47,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def rewind(snapshot, slot: nil)
       @slots&.use(slot) if slot
       @pending = nil
-      Compute.write_state(@arena, @graph.state_ranges, snapshot&.first)
-      Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
+      Compute.write_state(@arena, @graph.state_ranges, snapshot.first) if snapshot
+      Compute.check(Compute.run_chain([@ctx], 1, snapshot ? Compute::LOAD_STATE : Compute::CLEAR_STATE))
     end
 
     # Injects a deferred set now, while the target's last run still holds

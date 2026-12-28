@@ -457,6 +457,11 @@ static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     return Qnil;
 }
 
+static VALUE r_clear(VALUE self, VALUE ctx, VALUE ranges, VALUE count) {
+    citri_clear(gpu(ctx), citri_buffer_input(ranges, 2 * sizeof(uint64_t) * NUM2UINT(count)), NUM2UINT(count));
+    return Qnil;
+}
+
 void citri_init_compute(VALUE citri) {
     VALUE mod = rb_define_module_under(citri, "Compute");
     context_class = rb_define_class_under(mod, "Context", rb_cObject);
@@ -511,4 +516,5 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
+    rb_define_singleton_method(mod, "clear", r_clear, 3);
 }

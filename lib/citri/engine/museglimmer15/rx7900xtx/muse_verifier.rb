@@ -327,13 +327,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def rewind(position, snapshot, slot: nil)
       use(slot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
-      states, = snapshot
-      reader = states&.each
-      @active[0...-1].each do |g, _, arena|
-        ranges = g.state_ranges
-        Compute.write_state(arena, ranges, reader && Array.new(ranges.size) { reader.next })
+      if snapshot
+        reader = snapshot.first.each
+        @active[0...-1].each do |g, _, arena|
+          ranges = g.state_ranges
+          Compute.write_state(arena, ranges, Array.new(ranges.size) { reader.next })
+        end
       end
-      Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::LOAD_STATE))
+      Compute.check(Compute.run_chain(@chain, @active.size-1, snapshot ? Compute::LOAD_STATE : Compute::CLEAR_STATE))
       @tokens.slice!(position..)
       @position = position
       @history = plain(@tokens.last(Sampling::HISTORY)) if @history

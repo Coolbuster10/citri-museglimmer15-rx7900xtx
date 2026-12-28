@@ -1172,6 +1172,16 @@ void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count) 
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+// Fills disjoint device ranges ([offset, bytes] pairs) with zeros.
+void citri_clear(Compute *c, const uint64_t *ranges, uint32_t count) {
+    if (!count) return;
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    for (uint32_t i=0; i<count; ++i) vkCmdFillBuffer(c->cmd, c->local_buffer, ranges[2*i], ranges[2*i+1], 0);
+    memory_barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+}
+
 static uint64_t now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
