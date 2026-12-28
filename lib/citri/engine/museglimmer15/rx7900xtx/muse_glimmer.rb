@@ -434,29 +434,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Matrix prompt attention covers a sliding-window ring in one split and
-    # a full cache in splits of FULL_SPLIT slots. Batches of up to 16 rows
-    # (verification, the drafter's block) split the cache SHORT_SPLITS ways,
-    # so that enough workgroups share the work; shorter ones pad to 16 rows.
+    # a full cache's written positions in FULL_SPLITS equal ones. Batches of
+    # up to 16 rows (verification, the drafter's block) take SHORT_SPLITS and
+    # SHORT_FULL_SPLITS instead, so that enough workgroups share the work;
+    # shorter ones pad to 16 rows.
     # The RX 7900 XTX holds 144 of these workgroups at a time. A full cache
     # gets 192 (96 for up to eight rows, whose workgroups take twice the
     # heads): 32 splits left processors idle, and 72 cost more to merge.
-    FULL_SPLIT = 8192
     SHORT_SPLITS = 32
     SHORT_FULL_SPLITS = 48
-    # A full cache longer than FULL_SPLITS fixed splits (262,144 positions)
-    # splits the positions a batch has written instead, as short batches do:
-    # fixed splits there would mostly be empty, and their partials would
-    # leave room for fewer prompt rows per pass.
-    FULL_SPLITS = 32
+    # The partials of three splits leave room for all 512 rows of a prompt
+    # batch in one pass (up to seven would); 32 took five passes. One and two
+    # are slower for short prompts late in a session, six is no faster.
+    FULL_SPLITS = 3
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
-    def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention? &&
-                                (@capacity + FULL_SPLIT - 1) / FULL_SPLIT > FULL_SPLITS
+    def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention?
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
       short = args[10].zero? ? SHORT_FULL_SPLITS : SHORT_SPLITS
       return ((positions + short - 1) / short + 31) / 32 * 32 if @batch <= 16
-      return args[10] unless args[10].zero?
-      matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
+      args[10].zero? ? PROMPT_TILE : args[10]
     end
     def prompt_tiles(args)
       return FULL_SPLITS if written_splits?(args)
@@ -538,7 +535,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
         if @batch <= 16 || written_splits?(args)
-          # Short batches, and long full caches, size their splits from the
+          # Short batches, and full caches, size their splits from the
           # batch's last position.
           split = 0
           collect[7], collect[11], collect[12], collect[13] = 1, 1, pos+@batch-1, ring

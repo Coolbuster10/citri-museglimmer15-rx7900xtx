@@ -29,10 +29,10 @@ RUBY ?= ruby
 RELAX = ext/citri/engine/museglimmer15/rx7900xtx/relax-shared-memory.rb
 
 build/decode_muse.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
-	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/decode_muse_prompt.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
-	glslc --target-env=vulkan1.3 -DMUSE -DPROMPT -O $< -o $@
+	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
 build/dflash2_top16.spv: shaders/dflash2_top16.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
