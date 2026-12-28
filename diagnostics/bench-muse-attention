@@ -14,8 +14,8 @@ start = Integer(ARGV.fetch(0, 10_000))
 shader = File.expand_path("../build/#{ARGV.fetch(1, 'muse_prompt_attention')}.spv", __dir__)
 waves = Integer(ARGV.fetch(2, 8))
 splits = Integer(ARGV.fetch(3, 1))
-# BATCH=N times N tokens (verification windows: the _short builds, with
-# SPLITS splits of the ring).
+# BATCH=N times N tokens (verification windows, with SPLITS splits of the
+# ring; with FULL=1, muse_prompt_attention_full_short).
 batch = Integer(ENV.fetch('BATCH', 512))
 heads, kvheads, dim, ring, window = 32, 2, 128, 2560, 2048
 full = ENV['FULL'] == '1'

@@ -419,7 +419,17 @@ Tried without gain: one dispatch for Q/K/V/gate (the barrier-free dispatches alr
 
 ### Mesa versions
 
-From Mesa 25.3, RADV runs compute shaders that use shared memory in CU mode instead of WGP mode ([`dd2f34c7772`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/dd2f34c7772), "radv: use CU mode when LDS is used"), and its compiler also handles the staging options from #2 well. The two favour different int8 matrix kernels: before 25.3, the 128-row tile is the faster; from 25.3, the 64-row tile with `FETCHOPT`, `FETCHFIRST` and `BANKSWIZ`. So the engine builds both (`muse_matrix_int8` and `muse_matrix_swiglu`, and their `_64` variants) and picks one at startup from the Vulkan driver's ID and version (`MuseGlimmer.cu_mode?`, read through `Compute.driver`). In CU mode, prompt batches of more than 16 tokens also build their attention queries in registers (the `_short` kernels), which was 2.0% faster there and 1.1% slower before 25.3.
+From Mesa 25.3, RADV runs compute shaders that use shared memory in CU mode instead of WGP mode ([`dd2f34c7772`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/dd2f34c7772), "radv: use CU mode when LDS is used"). The engine runs the same kernels with every version: int8 matrix tiles of 64 tokens in four waves (#20), whose 9.2 KiB of shared memory let several workgroups share a CU, and sliding-window attention with its queries in registers. Prefill of Strata's prompts against 0.4.2, which picked its kernels by the driver's version (`bin/citri-bench ordinary --context-size 65536`, tokens/s; one to three runs each):
+
+| Mesa | Prompt | 0.4.2 | One set of kernels |
+| --- | --- | ---: | ---: |
+| 25.2.8 | Python | 1,435 | 1,419 |
+| 25.2.8 | English | 1,436 | 1,423 |
+| 26.2.4 | Python | 1,333 | 1,424 |
+
+The Python runs on 25.2.8 read the same text through the server's chat format. The cache and the replies are identical to 0.4.2's on each driver. On 25.2.8, at 6,516 tokens, the tile accounts for 0.8% of the loss and the queries for 0.4%.
+
+Up to 0.4.2 there were two sets, chosen at startup: before 25.3, tiles of 128 rows by 128 tokens in eight waves; from 25.3, 64 rows by 128 tokens with `FETCHOPT`, `FETCHFIRST` and `BANKSWIZ`, staging options from #2, and prompt batches' attention queries in registers. The measurements below are of those.
 
 Python prefill at 65,536 tokens of context (`bin/citri-bench ordinary --prompt python`), with each kernel alone and with the engine at `b0b6620` (which adds the prompt batches' norm units); 25.3.0 was built from source and 26.2.4 ran in an Ubuntu 26.04 container, on the same card:
 
@@ -429,7 +439,7 @@ Python prefill at 65,536 tokens of context (`bin/citri-bench ordinary --prompt p
 | 25.3.0 | 1,167 | 1,181 | 1,201.2 |
 | 26.2.4 | 1,171 | 1,192 | 1,225.3 |
 
-Outputs are identical between the tiles and to the previous kernel on each driver, and decode is unchanged. Even with the faster kernel, prefill is 7–9% slower with Mesa 25.3 and later than with 25.2.8 on this card.
+Outputs are identical between the tiles and to the previous kernel on each driver, and decode is unchanged. Even with the faster kernel, prefill was 7–9% slower with Mesa 25.3 and later than with 25.2.8 on this card.
 
 The strips of `89e5766` against the 132-word tiles, both built and run in the Mesa 26.2.4 container (prefill: means of two runs with the 64-row tile; verification at 8 / 16 rows; rounds: Strata's prompts, 20 runs each):
 
@@ -446,7 +456,7 @@ The strips of `89e5766` against the 132-word tiles, both built and run in the Me
 | DFlash2, English | 121.2 ± 9.8 | 126.8 ± 8.3 |
 | Plain decode, Python | 47.7 | 48.4 |
 
-With the strips, the 128-row tile is still the slower there (1,234, 1,288 and 1,165 tokens/s at the three lengths), and so is the 64-row tile without its options (1,313 at 20,284 tokens, from 1,348). `BANKSWIZ` no longer helps measurably (1,357 without it). `muse_rows` is bit-identical across its token counts there too.
+With the strips, the 128-row tile was still the slower there (1,234, 1,288 and 1,165 tokens/s at the three lengths), and so was the 64-row tile without its options (1,313 at 20,284 tokens, from 1,348). `BANKSWIZ` no longer helped measurably (1,357 without it). `muse_rows` is bit-identical across its token counts there too.
 
 ### Next
 

@@ -12,9 +12,9 @@
 // int8 with one scale per token. Per group g of 256 columns, a row's dot
 // with a token is xs * (fx_g * sum(q*c) + fy_g * sum(c)): sixteen
 // 16x16x16 int8 products give sum(q*c) exactly in int32, and the factors
-// fold it into FP32 once per group. A workgroup of eight waves32 owns ROWS
-// rows (128, or 64) and 128 tokens, each wave 32 rows by ACC_C*16 tokens
-// (64, or 32), so that per sixteen columns two weight tiles and ACC_C
+// fold it into FP32 once per group. A workgroup of THREADS/32 waves32 owns
+// ROWS rows (64, or 128 for SWIGLU) and TOKENS tokens, each wave 32 rows
+// by ACC_C*16 tokens, so that per sixteen columns two weight tiles and ACC_C
 // activation tile loads feed 2*ACC_C products. The weights are strips of
 // sixteen rows (citri_row_strips): lane l keeps its own rows' words in
 // registers and builds the weight tiles from them. The activation codes of
@@ -23,16 +23,10 @@
 // of lane l: row 2i+l/16, column l%16) is checked at startup; a mismatch
 // writes NaN.
 //
-// Which options are fastest depends on the driver (RX 7900 XTX, Python
-// prefill, unimo-chan's #2): RADV before Mesa 25.3 runs the 128-row tile
-// without options fastest. From 25.3, RADV runs shaders that use shared
-// memory in CU mode, where the 64-row tile with FETCHOPT, FETCHFIRST and
-// BANKSWIZ is about 15% faster (see shaders.mk and MuseGlimmer.matrix_rows).
-//
-// FETCHOPT: only the threads that store them load a token's code sums. FETCHFIRST: a stage starts the next stage's loads
-// before it stores its own. BANKSWIZ: shared memory rows of 8-byte units,
-// rows 8-15 of each 16 shifted by one unit, against bank conflicts in the
-// tile loads.
+// A workgroup of four waves and 64 tokens stages 9.2 KiB, so that several
+// fit in a CU where RADV runs these shaders in CU mode (from Mesa 25.3). 128
+// rows by 128 tokens in eight waves is 7% slower there, and at most 1% faster
+// in WGP mode, before 25.3.
 //
 // SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
 // alternate sixteen gate rows (weights a) and the same sixteen up rows
@@ -46,11 +40,13 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 // Weight tensors start 16-word aligned.
 layout(binding=0,std430) restrict readonly buffer Quads { uvec4 weight_quads[]; };
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
-#ifndef ROWS
+#ifdef SWIGLU
 #define ROWS 128
+#else
+#define ROWS 64
 #endif
-#define TOKENS 128
-#define THREADS 256
+#define TOKENS 64
+#define THREADS 128
 // Row groups of 32 (a wave's rows), waves per row group, and each wave's
 // tiles of 16 tokens.
 #define RG (ROWS/32)
@@ -64,14 +60,7 @@ layout(local_size_x=THREADS) in;
 // Rows of 128 int8 codes (eight 16-byte units), padded by one unit against
 // bank conflicts in tile loads.
 #define STRIDE (STAGE/16+1)
-#ifdef BANKSWIZ
-// The same rows in 8-byte units (18 a row with the padding), rows 8-15 of
-// each 16 one unit later.
-#define SWIZ_STRIDE (2*STRIDE)
-shared uvec2 activations[TOKENS*SWIZ_STRIDE+2];
-#else
 shared uvec4 activations[TOKENS*STRIDE];
-#endif
 // Sum of each token's codes over the group.
 shared int totals[TOKENS];
 shared int32_t layout_probe[256];
@@ -103,9 +92,8 @@ uint own_at[2], own_factor_at[2];
 
 // Each thread stages AB activation blocks per stage; their addresses advance
 // by four blocks a stage. x_at: its first activation code word; total_at: the
-// code sum word of the first block of token t%TOKENS. Without FETCHOPT every
-// thread loads the sums, without branches, so that the compiler need not wait
-// for the loads before the stage's matrix products.
+// code sum word of the first block of token t, which the first TOKENS threads
+// load.
 uint x_at[AB], total_at;
 
 void fetch(uint s,out Staged d) {
@@ -122,9 +110,7 @@ void fetch(uint s,out Staged d) {
     // A group's eight code sums, fetched with its first stage.
     uint at=total_at+40*s;
     d.total=0;
-#ifdef FETCHOPT
     if(gl_LocalInvocationIndex<TOKENS)
-#endif
     [[unroll]] for(uint b=0;b<8;b++) d.total+=int(w[at+10*b]);
 }
 
@@ -135,27 +121,15 @@ void store(uint s,Staged d) {
     if(first && tid<TOKENS) totals[tid]=d.total;
     [[unroll]] for(uint r=0;r<AB;r++) {
         uint token=(tid>>2)+(THREADS/4)*r;
-#ifdef BANKSWIZ
-        uint at=token*SWIZ_STRIDE+4*part+((token>>3)&1u);
-        activations[at]=d.x[r][0].xy;
-        activations[at+1]=d.x[r][0].zw;
-        activations[at+2]=d.x[r][1].xy;
-        activations[at+3]=d.x[r][1].zw;
-#else
         uint at=token*STRIDE+2*part;
         activations[at]=d.x[r][0];
         activations[at+1]=d.x[r][1];
-#endif
     }
 }
 
 // A wave's tile loads: tokens at a staged row, column unit ks.
 void load_tokens(out MAT(int8_t,gl_MatrixUseB) m,uint token,uint ks) {
-#ifdef BANKSWIZ
-    coopMatLoad(m,activations,token*SWIZ_STRIDE+2*ks+((gl_SubgroupInvocationID>>3)&1u),SWIZ_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
-#else
     coopMatLoad(m,activations,token*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
-#endif
 }
 
 void main() {
@@ -206,15 +180,9 @@ void main() {
             barrier();
             // Unconditional (the last stage fetches itself again): around a
             // branch the compiler waits for the loads at the join.
-#ifdef FETCHFIRST
-            if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
-            if(h==0) store(s,even); else store(s,odd);
-            barrier();
-#else
             if(h==0) store(s,even); else store(s,odd);
             barrier();
             if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
-#endif
             [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
                 MAT(int8_t,gl_MatrixUseB) xb[ACC_C];
                 [[unroll]] for(uint c=0;c<ACC_C;c++) load_tokens(xb[c],wave_token+16*c,ks);
