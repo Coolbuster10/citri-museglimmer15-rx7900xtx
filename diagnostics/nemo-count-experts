@@ -1,0 +1,24 @@
+#!/usr/bin/env ruby
+# nemo-count-experts MODEL NAME=FILE...: how often each expert is chosen while reading these
+# texts, and how much memory the rarely chosen ones take.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'json'
+require 'citri/engine/nemochonk'
+include Citri::Engine::NemoChonk
+model = Model.new(ARGV[0], 8192, tally: true)
+vocab = Base::Vocab.open(ARGV[0])
+bytes = Hash.new(0)
+model.gguf.tensors.each_value { |t| bytes[t.name[/\Ablk\.(\d+)\.ffn_(up|down)_exps/, 1].to_i] += Graph.stored_bytes(t) if t.name.include?('_exps') }
+counts, before = {}, nil
+ARGV.drop(1).each do |arg|
+  name, file = arg.split('=', 2)
+  ids = Base::Vocab.tokens(vocab, File.read(file)).first(4000)
+  model.reset
+  model.read(ids)
+  now = model.graphs.map(&:tallies).reduce(:merge)
+  counts[name] = now.to_h { |layer, list| [layer, before ? list.zip(before[layer]).map { |a, b| a - b } : list] }
+  before = now
+  puts format('%s: %d tokens, choices per layer %d', name, ids.size, counts[name].first.last.sum)
+end
+File.write(ENV['OUT'], JSON.dump(counts: counts, bytes: bytes)) if ENV['OUT']
+model.close

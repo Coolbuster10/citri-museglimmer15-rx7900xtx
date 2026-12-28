@@ -1,0 +1,49 @@
+#!/usr/bin/env ruby
+# nemo-check-draft MODEL TOKENS.bin [CONTEXT]: drafted tokens must leave exactly the results and
+# the state of single ones, whether they were right or wrong. Then what a check costs.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'digest'
+require 'citri/engine/nemochonk/model'
+include Citri::Engine::NemoChonk
+now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+tokens = File.binread(ARGV[1]).unpack('l<*')
+prompts = [40, tokens.size] # before and after attention becomes sparse
+model = Model.new(ARGV[0], (ARGV[2] || 8192).to_i, check: true)
+puts format('%.0f MiB', model.bytes / 1048576.0)
+rng, bad, times = Random.new(1), 0, Hash.new { |h, k| h[k] = [] }
+prompts.each do |count|
+  model.reset
+  token = model.read(tokens.first(count))
+  start, state = model.position, model.export_state
+  digest = -> { Digest::SHA256.hexdigest([model.export_state, model.export_caches(model.position)].flatten.join) }
+  text, rows, digests = [], [], []
+  32.times do
+    text << token
+    t = now.()
+    token = model.read([token])
+    times[1] << now.() - t
+    rows << model.candidates
+    digests << digest.()
+  end
+  model.import_state(start, state)
+  at = 0
+  sizes = [8, 2, 5, 8, 3, 8, 4, 6, 7, 8].cycle
+  while at < text.size
+    size = [sizes.next, text.size - at].min
+    right = rng.rand(size) + 1 # this many are kept, the rest is wrong
+    t = now.()
+    model.check(text[at, right] + Array.new(size - right) { rng.rand(100_000) + 1000 })
+    same = (0...right).all? { |i| model.candidates(i) == rows[at + i] && model.greedy(i) == (text[at + i + 1] || token) }
+    t2 = now.()
+    model.accept(right)
+    times[size] << now.() - t2 + t2 - t
+    at += right
+    exact = digest.() == digests[at - 1]
+    bad += 1 unless same && exact
+    puts "after #{start + at} tokens (#{size} checked, #{right} right): results #{same ? 'same' : 'DIFFERENT'}, state #{exact ? 'same' : 'DIFFERENT'}" unless same && exact
+  end
+  puts "after a prompt of #{count}: #{bad} differences"
+end
+times.sort.each { |n, list| puts format('%d tokens: median %.1f ms', n, list.sort[list.size / 2] * 1e3) }
+model.close
+exit 1 unless bad.zero?

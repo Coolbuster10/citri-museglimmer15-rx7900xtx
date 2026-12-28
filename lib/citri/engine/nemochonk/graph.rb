@@ -69,6 +69,7 @@ module Citri
         TILED = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0].freeze
         PLAIN = %w[IQ1_S IQ1_M].freeze
         CANDIDATES = 1024 # tokens that the CPU samples from
+        CHECK = 8 # the last token and the drafted ones that are read with it
         attr_reader :ctx, :arena, :layers, :state
 
         # Layers per group: a storage buffer holds less than 4 GiB.
@@ -89,7 +90,11 @@ module Citri
         def self.stored_bytes(t) = Weights.row_size(t) * t.dims.drop(1).reduce(1, :*)
         def self.kernel_path(name) = File.join(Base::ROOT, "build/nemo/#{name}.spv")
 
-        def initialize(model, layers, capacity, work, batches: [], embed: false, head: false)
+        # check: also schedules that read a few drafted tokens. The first uses the arithmetic of
+        # single tokens but leaves the recurrent state as it is. The second then takes the state
+        # past the tokens that turned out right.
+        def initialize(model, layers, capacity, work, batches: [], embed: false, head: false, check: false, tally: false)
+          @tallies = {} if tally # layer to the place of its experts' counts
           @model, @layers, @capacity, @work = model, layers, capacity, work
           @words = 0
           @kernels, @state, @caches, @constants, @stored, @kept = {}, [], [], {}, {}, {}
@@ -98,9 +103,10 @@ module Citri
           @width = meta('embedding_length')
           @eps = bits(meta('attention.layer_norm_rms_epsilon'))
           @layer_eps = bits(meta('attention.layer_norm_epsilon'))
-          @schedules = [1, *batches].map do |tokens|
-            @tokens, @steps = tokens, []
-            schedule(embed, head)
+          @most = check ? CHECK : 1 # rows of what a batch of the prompt does not need
+          @schedules = [[:one, 1], *batches.map { |n| [:batch, n] }, *([[:check, CHECK], [:accept, CHECK]] if check)].map do |kind, tokens|
+            @kind, @tokens, @steps = kind, tokens, []
+            kind == :accept ? accept : schedule(embed, head)
             @steps
           end
         end
@@ -145,6 +151,9 @@ module Citri
         def import_state(data) = @state.zip(data) { |(offset, words), bytes| @arena[offset * 4, words * 4] = bytes }
         def import_caches(data) = @caches.zip(data) { |(offset, _), bytes| @arena[offset * 4, bytes.bytesize] = bytes }
 
+        # How often each expert of each layer was chosen.
+        def tallies = @tallies.transform_values { |offset| @arena[offset * 4, meta('expert_count') * 4].unpack('L*') }
+
         # GPU milliseconds of the last run by kernel, when opened with profile (of the batch
         # with CITRI_PROFILE_PROMPT set, else of a single token).
         def times
@@ -173,7 +182,8 @@ module Citri
 
         def meta(key) = @model.metadata.fetch("nemochonk.#{key}")
         def bits(x) = [x].pack('e').unpack1('L<')
-        def batch? = @tokens > 1
+        def batch? = @kind == :batch
+        def check? = @kind == :check
 
         def reserve(words)
           @words = (@words + 63) & ~63
@@ -251,6 +261,7 @@ module Citri
           lanes = cols < 1024 ? 8 : 32
           groups = (rows + 128 / lanes - 1) / (128 / lanes)
           grid = groups > 65_535 ? [groups / 4, 4] : [groups, 1]
+          return run('check', grid, x, quant, out, cols, offset, rows, add, stride || rows, @table, constants: [format(t), lanes], label: label) if check?
           run('project', grid, x, quant, out, cols, offset, rows, add, 0, 0, 0, @table, constants: [format(t), lanes], label: label)
         end
 
@@ -265,7 +276,7 @@ module Citri
                        constants: [0, format(t)], label: "project #{name}")
           end
           lanes = cols < 1024 ? 8 : 32
-          run('project', [rows / (128 / lanes), 1, used], 0, quant, out, cols, offset, rows, 0, ids, stride, own ? 1 : 0, @table,
+          run('project', [rows / (128 / lanes), 1, used * @tokens], 0, quant, out, cols, offset, rows, 0, ids, stride, own ? 1 : used, @table, used,
               constants: [format(t), lanes], label: "project #{name}")
         end
 
@@ -290,10 +301,11 @@ module Citri
           norms = reads.map { |read, norm| values << [tensor(read), 3]; weight(norm) }
           @layer = here
           constants = (@constants[values] ||= reserve(18))
-          tokens, @tokens = @tokens, head ? 1 : @tokens
+          last = head && !check?
+          tokens, @tokens = @tokens, last ? 1 : @tokens
           floats, quant = reading(0)
           sums = @work[:sums, 256]
-          stage(each_token('streams', @width / 32, streams, @width, update, constants, reads.size, floats, sums, head ? 1 : 0))
+          stage(each_token('streams', @width / 32, streams, @width, update, constants, reads.size, floats, sums, last ? 1 : 0))
           stage(each_token('normalize', [@width / 32, reads.size], floats, @width, sums, norms[0], norms[1] || 0, @eps, quant, input: true)) unless reads.empty?
           @tokens = tokens
         end
@@ -341,13 +353,14 @@ module Citri
           stages = [[project('ffn_gate_inp', x, quant, logits), project('ffn_latent_down', x, quant, down)],
                     [each_token('route', 1, logits, weight('exp_probs_b.bias'), count, used, scale, ids, weights),
                      each_token('pack', latent / 32, down, down_quant, constants: [0])]]
+          count_them = run('tally', 1, ids, used, @tallies[@layer] ||= reserve(count)) if @tallies
           if batch?
-            stages << [run('sort', 1, ids, count, used, *jobs)]
+            stages << [run('sort', 1, ids, count, used, *jobs), count_them]
             stages << [experts('ffn_up_exps', down_quant, up_quant, ids)]
           else
-            up = @work[:up, used * ff, rows: 1]
-            stages << [experts('ffn_up_exps', down_quant, up, ids)]
-            stages << [run('square', [ff / 32, used], up, up_quant, constants: [0], label: 'square experts')]
+            up = @work[:up, used * ff, rows: @most]
+            stages << [experts('ffn_up_exps', down_quant, up, ids), count_them]
+            stages << [run('square', [ff / 32, used, @tokens], up, up_quant, constants: [0], label: 'square experts')]
           end
           stages << [experts('ffn_down_exps', up_quant, out, ids, own: true)]
           stages << [each_token('latent', 1, out, latent, used, weights, weight('ffn_routed_norm.weight'), @eps, latent_quant, input: true)]
@@ -374,21 +387,43 @@ module Citri
 
         def delta(routed)
           x, quant = reading(0)
-          raw, mixed = @work[:raw, MIXED, set: :delta], @work[:mixed, MIXED, set: :delta]
-          alpha, beta, gate = @work[:alpha, HEADS, set: :delta], @work[:beta, 3 * HEADS, set: :delta], @work[:gate, 1536, set: :delta]
+          raw, mixed, alpha, beta = mixer_inputs
+          gate = @work[:gate, 1536, set: :delta]
           out, out_quant, update = @work[:delta, 1536, set: :delta], @work[:delta_quant, 1536 / 32 * 16, set: :delta], @work[:update, @width]
           history = keep(:history, RING * MIXED)
-          stride = batch? ? MIXED : nil
+          stride = MIXED unless @kind == :one
           mixer = [[project('attn_q', x, quant, raw, stride: stride), project('attn_k', x, quant, raw + 3072, stride: stride),
                     project('attn_v', x, quant, raw + 12_288, stride: stride), project('attn_gate', x, quant, gate),
                     project('ssm_alpha', x, quant, alpha), project('ssm_beta', x, quant, beta)],
                    [each_token('mix_qkv', MIXED / 128, raw, weight('ssm_conv1d.weight', half: true), history, MIXED, 4 * HEADS, mixed, RING)],
-                   [run('delta', 2 * HEADS, mixed, alpha, beta, weight('ssm_dt.bias'), weight('ssm_a.weight'), keep(:delta, HEADS * 64 * 128), out, HEADS, MIXED),
+                   [step(mixed, alpha, beta, out, peek: check?),
                     (run('remember', MIXED / 128, raw, history, MIXED, RING) if batch?)].compact,
                    [each_token('delta_out', HEADS, out, gate, weight('ssm_norm.weight'), @eps, out_quant, input: true)],
                    [project('attn_output', out, out_quant, update)]]
           interleave(mixer, routed)
           update
+        end
+
+        def step(mixed, alpha, beta, out, peek: false)
+          run('delta', 2 * HEADS, mixed, alpha, beta, weight('ssm_dt.bias'), weight('ssm_a.weight'), keep(:delta, HEADS * 64 * 128), out, HEADS, MIXED, peek ? 1 : 0)
+        end
+
+        # Of a check, each layer keeps its own until the state may move.
+        def mixer_inputs
+          {raw: MIXED, mixed: MIXED, alpha: HEADS, beta: 3 * HEADS}.map do |name, words|
+            %i[check accept].include?(@kind) ? @work[[name, @layer], words, rows: CHECK] : @work[name, words, set: :delta]
+          end
+        end
+
+        # COUNT is now the number of tokens to keep. Repeats the recurrent steps of a check.
+        def accept
+          steps = @layers.flat_map do |layer|
+            @layer = layer
+            next [] unless tensor?('ssm_a.weight')
+            raw, mixed, alpha, beta = mixer_inputs
+            [step(mixed, alpha, beta, @work[:delta, 1536, set: :delta]), run('remember', MIXED / 128, raw, keep(:history, RING * MIXED), MIXED, RING)]
+          end
+          stage(*steps)
         end
 
         def attention(routed)
@@ -424,18 +459,19 @@ module Citri
           update
         end
 
-        # Reads one row, also after a batch.
+        # Reads one row, also after a batch, but all of a check.
         def build_head
-          @layer, @tokens = nil, 1
+          @layer, @tokens = nil, check? ? CHECK : 1
           count = tensor('output.weight').dims.last
-          logits = @work[:logits_out, count, rows: 1]
+          logits, out = @work[:logits_out, count, rows: @most], @work[:candidates, 2 + 2 * CANDIDATES, rows: @most]
           stage(project('output', *reading(0), logits))
-          stage(run('candidates', 1, logits, count, CANDIDATES, @work[:candidates, 2 + 2 * CANDIDATES, rows: 1]))
+          stage(*Array.new(@tokens) { |i| run('candidates', 1, logits + i * count, count, CANDIDATES, out + i * (2 + 2 * CANDIDATES)) })
         end
 
         def load_weights
           @arena[@table * 4, @tables.bytesize] = @tables
           reset
+          @tallies&.each_value { |offset| @arena[offset * 4, meta('expert_count') * 4] = "\0" * (meta('expert_count') * 4) }
           File.open(@model.path, 'rb') do |io|
             @constants.each do |values, offset|
               data = values.map { |t, n, zeros| t ? read(io, t, 0, n * 4) : "\0" * (zeros * 4) }.join

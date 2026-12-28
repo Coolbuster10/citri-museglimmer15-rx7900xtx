@@ -134,6 +134,70 @@ class NemoChonkTest < Minitest::Test
     assert_raises(RangeError) { work[:d, 1000, set: :two] }
   end
 
+  # Writes `text` whatever it read, but only if what it read is the text so far.
+  class Reciter
+    attr_reader :state, :runs
+
+    def initialize(text) = (@text, @state, @runs = text, [], 0)
+
+    def read(tokens)
+      @state.concat(tokens)
+      @runs += 1
+      @rows = [@state == @text.first(@state.size) ? @text[@state.size] : -1]
+      yield tokens
+    end
+
+    def check(tokens)
+      @runs += 1
+      @checked = tokens
+      @rows = tokens.each_index.map { |i| (seen = @state + tokens.first(i + 1)) == @text.first(seen.size) ? @text[seen.size] : -1 }
+    end
+
+    def accept(count) = @state.concat(@checked.first(count))
+    def greedy(row = 0) = @rows.fetch(row)
+  end
+
+  def recite(text, start, limit, draft: true)
+    model = Reciter.new(text)
+    session = NemoChonk::Session.new(model)
+    session.append(text.first(start))
+    now = 0.0
+    continuation = NemoChonk::Continuation.new(session, (NemoChonk::Draft.new(text.first(start)) if draft), clock: -> { now += 0.01 })
+    out, row = [], 0
+    while out.size < limit
+      out << model.greedy(row)
+      row = continuation.next(out.last, limit - out.size) if out.size < limit
+    end
+    continuation.finish
+    assert_equal text.first(start + limit - 1), model.state
+    assert_equal model.state, session.ids
+    [out, model.runs, continuation]
+  end
+
+  def test_drafting_changes_the_number_of_runs_but_not_the_text
+    rng = Random.new(3)
+    file = Array.new(300) { rng.rand(1000) }
+    edited = file.each_slice(40).flat_map { |part| [*part.first(38), rng.rand(1000)] } # small changes all over
+    text = file + edited + Array.new(8) { 5 }
+    (1..40).each do |limit|
+      out, = recite(text, file.size + 3, limit)
+      assert_equal text[file.size + 3, limit], out
+    end
+    out, runs, continuation = recite(text, file.size + 3, 250)
+    assert_equal text[file.size + 3, 250], out
+    assert_operator runs, :<, 90
+    assert_operator continuation.accepted, :<=, continuation.checked
+  end
+
+  def test_no_drafting_where_nothing_repeats_or_guesses_are_wrong
+    rng = Random.new(4)
+    plain = Array.new(600) { |i| i }
+    assert_equal 0, recite(plain, 100, 400).last.checked
+    # Three familiar tokens, always followed by something else.
+    traps = (0...150).flat_map { |i| [7, 8, 9, 1000 + rng.rand(100_000)] }
+    assert_operator recite(traps, 200, 390).last.checked, :<=, 14
+  end
+
   def test_a_side_question_does_not_cost_the_chat
     model = FakeModel.new
     session = NemoChonk::Session.new(model)

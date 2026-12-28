@@ -4,6 +4,7 @@ require_relative 'nemochonk/model'
 require_relative 'nemochonk/session'
 require_relative 'nemochonk/sampling'
 require_relative 'nemochonk/chat'
+require_relative 'nemochonk/draft'
 
 module Citri
   module Engine
@@ -21,9 +22,10 @@ module Citri
           def prompt_tokens = ids.size
         end
 
-        def initialize(path, context_size: 65_536, model_id: nil, reasoning: nil, chat_cache_mib: 256)
+        def initialize(path, context_size: 65_536, model_id: nil, reasoning: nil, chat_cache_mib: 256, draft: false)
           @reasoning = reasoning
-          @model = Model.new(path, context_size)
+          @draft = draft
+          @model = Model.new(path, context_size, check: draft)
           @context_size = context_size
           metadata = @model.gguf.metadata
           @model_id = model_id || metadata.fetch('general.name', File.basename(path, '.gguf'))
@@ -77,15 +79,17 @@ module Citri
           timings.finish_prompt
           recent = ids.last(Sampling::PENALTY_WINDOW)
           finish = 'length'
+          text = Continuation.new(@session, (Draft.new(ids) if @draft))
+          row = 0
           while timings.predicted_n < limit
-            id = prepared.sampling.greedy? ? @model.greedy : prepared.sampling.draw(@model.candidates, recent, rng)
+            id = prepared.sampling.greedy? ? @model.greedy(row) : prepared.sampling.draw(@model.candidates(row), recent, rng)
             timings.record_token
             if Base::Vocab.eog?(@vocab, id) || !write(reader, id, prepared.chat)
               finish = 'stop'
               break
             end
             recent = [*recent, id].last(Sampling::PENALTY_WINDOW)
-            @session.append([id]) if timings.predicted_n < limit
+            row = text.next(id, limit - timings.predicted_n) if timings.predicted_n < limit
           end
           reader.finish
           finish == 'stop' && reader.calls.positive? ? 'tool_calls' : finish
@@ -93,7 +97,11 @@ module Citri
           # Nobody can use this process any more. AIMD reports that it ended.
           warn "nemochonk: the GPU failed: #{e.message}"
           Thread.new { sleep 1; exit!(1) }
+          text = nil
           raise
+        ensure
+          text&.finish # also when nobody reads the answer any more
+          warn "nemochonk: #{text.accepted} of #{text.checked} drafted tokens were right" if text&.checked&.positive?
         end
 
         private

@@ -4,7 +4,7 @@
 // each token the row decays once, takes three Householder steps, and is read with the query.
 // A workgroup is half a head: 32 rows, one subgroup each.
 layout(local_size_x=1024) in;
-layout(push_constant) uniform Params { uint mixed,alpha,beta,bias,rate,state,outvec,heads,channels; } p;
+layout(push_constant) uniform Params { uint mixed,alpha,beta,bias,rate,state,outvec,heads,channels,peek; } p; // peek: leave the state as it is
 void main() {
     uint lane=gl_SubgroupInvocationID,head=gl_WorkGroupID.x/2;
     uint row=32*(gl_WorkGroupID.x%2)+gl_SubgroupID,at=p.state+(head*64+row)*128+lane;
@@ -25,5 +25,5 @@ void main() {
         float v=subgroupAdd(dot(s,vec4(readf(q),readf(q+32),readf(q+64),readf(q+96))));
         if(lane==0) put(p.outvec+(t*p.heads+head)*64+row,v*0.08838834764831845);
     }
-    [[unroll]] for(uint k=0;k<4;k++) w[at+32*k]=floatBitsToUint(s[k]);
+    if(p.peek==0) [[unroll]] for(uint k=0;k<4;k++) w[at+32*k]=floatBitsToUint(s[k]);
 }

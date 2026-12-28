@@ -18,6 +18,7 @@ parser = OptionParser.new do |o|
   o.on('--model-id NAME', 'as the API reports it') { |v| options[:model_id] = v }
   o.on('--reasoning LEVEL', %w[low high max], 'for requests that do not say it, default high') { |v| options[:reasoning] = v }
   o.on('--chat-cache MIB', Integer, 'memory for chats that are not the current one, default 256') { |v| options[:chat_cache_mib] = v }
+  o.on('--draft', 'guess that text repeats, and check several tokens at once') { options[:draft] = true }
   o.on('--api-key-file FILE', 'requires one of its keys, one per line') { |v| keys = File.readlines(v, chomp: true).map(&:strip).reject(&:empty?) }
 end
 # A web page can make its own name point to this computer. Only requests to a local name are

@@ -5,13 +5,14 @@
 // One token: outvec = matrix * x, for GGUF formats 32+type (lane-packed, see
 // compact_dot.glsl) and BF16_RAW. WIDTH lanes share a row: 32, or 8 for the latent width,
 // whose rows hold 24 blocks. With `ids`, workgroup z reads expert ids[z] of matrices
-// `stride` words apart (and input z when own_input is set).
+// `stride` words apart, of which the first `used` for each token. own_input: how many
+// workgroups z share an input, 0 for all.
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(binding=1,std430) buffer Work { uint a[]; };
 layout(constant_id=0) const uint FORMAT=1;
 layout(constant_id=1) const uint WIDTH=32;
-layout(push_constant) uniform Params { uint x,qx,outvec,cols,weight,rows,add,ids,stride,own_input,tables; } p;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,weight,rows,add,ids,stride,own_input,tables,used; } p;
 #define ACTIVATIONS a
 #include "../tile_dot.glsl"
 
@@ -21,8 +22,9 @@ void main() {
     uint row=(128/WIDTH)*group+gl_LocalInvocationID.x/WIDTH;
     if(row>=p.rows) return;
     uint slot=gl_WorkGroupID.z, blocks=p.cols/32;
+    if(p.used!=0 && slot>=p.used*a[1]) return;
     uint weight=p.weight+(p.ids!=0 ? a[p.ids+slot]*p.stride : 0);
-    uint from=p.own_input!=0 ? slot : 0;
+    uint from=p.own_input!=0 ? slot/p.own_input : 0;
     xbase=p.x+from*p.cols;
     float sum=0;
     for(uint i=lane;i<blocks;i+=WIDTH) {

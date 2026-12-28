@@ -13,7 +13,7 @@ module Citri
         WORTH = {128 => 10, 256 => 160}.freeze
         attr_reader :graphs, :work, :position, :name, :gguf, :capacity
 
-        def initialize(path, capacity, layers: nil, batches: BATCHES, profile: false)
+        def initialize(path, capacity, layers: nil, batches: BATCHES, check: false, tally: false, profile: false)
           @gguf = GGUF.new(path)
           @file = File.open(path, 'rb')
           @file.advise(:random)
@@ -27,7 +27,7 @@ module Citri
           groups = Graph.split(@gguf, layers, capacity)
           make = lambda do |work|
             groups.each_with_index.map do |group, i|
-              Graph.new(@gguf, group, capacity, work, batches: batches, embed: whole && i.zero?, head: whole && i + 1 == groups.size)
+              Graph.new(@gguf, group, capacity, work, batches: batches, embed: whole && i.zero?, head: whole && i + 1 == groups.size, check: check, tally: tally)
             end
           end
           @work = Work.fit(batches.max || 1, &make)
@@ -53,8 +53,7 @@ module Citri
           at = 0
           while at < tokens.size
             part = tokens[at, Model.batch_size(tokens.size - at, @batches)]
-            rows = part.map { |t| @file.pread(2 * @width, @embedding.offset + 2 * @width * t) }.join
-            @work.arena[@graphs.first.embedding * 4, rows.bytesize] = rows
+            embed(part)
             run(part.size)
             at += part.size
             yield part if block_given?
@@ -62,23 +61,32 @@ module Citri
           greedy
         end
 
-        def greedy = @work.arena[candidate_offset + 4, 4].unpack1('L')
+        # Reads up to Graph::CHECK tokens with exactly the results they have one at a time. `row` of
+        # `greedy` and `candidates` is then the token's place. `accept` must follow.
+        def check(tokens)
+          raise ArgumentError, 'the context is full' if @position + tokens.size > @capacity
+          embed(tokens)
+          submit(tokens.size, 1 + @batches.size)
+        end
+
+        # The first `count` tokens of the last check were right: the state moves past them. The
+        # attention caches need no undoing, since nothing reads them beyond the position.
+        def accept(count)
+          submit(count, 2 + @batches.size)
+          @position += count
+        end
+
+        def greedy(row = 0) = @work.arena[candidate_offset(row) + 4, 4].unpack1('L')
 
         # Up to Graph::CANDIDATES pairs of token and logit after the last token, the likeliest first.
-        def candidates
-          count = @work.arena[candidate_offset, 4].unpack1('L')
-          @work.arena[candidate_offset + 8, 8 * count].unpack('Le' * count).each_slice(2).sort_by { |id, logit| [-logit, id] }
+        def candidates(row = 0)
+          count = @work.arena[candidate_offset(row), 4].unpack1('L')
+          @work.arena[candidate_offset(row) + 8, 8 * count].unpack('Le' * count).each_slice(2).sort_by { |id, logit| [-logit, id] }
         end
 
         # Runs the layers on `count` tokens whose input is in the working data.
         def run(count, batch: count > 1)
-          mode = batch ? 1 + @batches.index { |b| b >= count } : 0
-          @work.arena[0, 8] = [@position, count].pack('L2')
-          begin
-            Compute.check(Compute.run_chain(@graphs.map(&:ctx), @graphs.size, mode, !batch))
-          rescue RuntimeError => e
-            raise GPUFailure, e.message
-          end
+          submit(count, batch ? 1 + @batches.index { |b| b >= count } : 0)
           @position += count
         end
 
@@ -102,7 +110,19 @@ module Citri
 
         private
 
-        def candidate_offset = @work[:candidates, 2 + 2 * Graph::CANDIDATES, rows: 1] * 4
+        def embed(tokens)
+          rows = tokens.map { |t| @file.pread(2 * @width, @embedding.offset + 2 * @width * t) }.join
+          @work.arena[@graphs.first.embedding * 4, rows.bytesize] = rows
+        end
+
+        def submit(count, mode)
+          @work.arena[0, 8] = [@position, count].pack('L2')
+          Compute.check(Compute.run_chain(@graphs.map(&:ctx), @graphs.size, mode, mode.zero?))
+        rescue RuntimeError => e
+          raise GPUFailure, e.message
+        end
+
+        def candidate_offset(row) = (@work[:candidates, 2 + 2 * Graph::CANDIDATES] + row * (2 + 2 * Graph::CANDIDATES)) * 4
       end
     end
   end

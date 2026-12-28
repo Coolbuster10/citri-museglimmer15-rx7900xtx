@@ -55,6 +55,17 @@ module Citri
           end
         end
 
+        # Reads drafted tokens behind the chat. `accept` then says how many to keep.
+        def check(tokens)
+          @model.check(tokens)
+          @checked = tokens
+        end
+
+        def accept(count)
+          @model.accept(count)
+          @ids.concat(@checked.first(count))
+        end
+
         def self.common(a, b)
           n = [a.size, b.size].min
           return n if a[0, n] == b[0, n]

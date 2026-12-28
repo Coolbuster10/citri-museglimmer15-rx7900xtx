@@ -1,0 +1,8 @@
+#version 460
+#include "common.glsl"
+// Counts how often each expert was chosen, for diagnostics.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Params { uint ids,used,counts; } p;
+void main() {
+    for(uint i=gl_LocalInvocationID.x;i<COUNT*p.used;i+=128) atomicAdd(w[p.counts+a[p.ids+i]],1);
+}
