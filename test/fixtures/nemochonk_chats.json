@@ -1,0 +1,217 @@
+[
+ {
+  "name": "simple",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": null,
+  "effort": null,
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+ },
+ {
+  "name": "system and turns",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be terse."
+   },
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "hm",
+    "content": "b"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   },
+   {
+    "role": "user",
+    "content": "d"
+   }
+  ],
+  "tools": null,
+  "effort": "max",
+  "prompt": "<s>[SYSTEM_PROMPT]Be terse.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]a[/INST][THINK]hm[/THINK]b</s>[INST]c\n\nd[/INST]"
+ },
+ {
+  "name": "tools",
+  "messages": [
+   {
+    "role": "system",
+    "content": "S"
+   },
+   {
+    "role": "user",
+    "content": "Weather?"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Call.",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\":\"Köln\"}"
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c2",
+    "content": "noon"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "rain"
+   },
+   {
+    "role": "assistant",
+    "content": "Rain."
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Wetter für <heute>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "n": {
+        "type": "number",
+        "default": 1.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "now"
+    }
+   }
+  ],
+  "effort": "low",
+  "prompt": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Wetter für <heute>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"n\": {\"type\": \"number\", \"default\": 1.5}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Weather?[/INST][THINK]Call.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Köln\"}[TOOL_CALLS]now[ARGS]{}</s>[TOOL_RESULTS]rain[/TOOL_RESULTS][TOOL_RESULTS]noon[/TOOL_RESULTS]Rain.</s>[INST]ok[/INST]"
+ },
+ {
+  "name": "lost result",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "now",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "other",
+    "content": "1"
+   },
+   {
+    "role": "tool",
+    "content": "2"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "now"
+    }
+   }
+  ],
+  "effort": null,
+  "prompt": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"\", \"parameters\": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST][TOOL_CALLS]now[ARGS]{}</s>[TOOL_RESULTS]1[/TOOL_RESULTS][TOOL_RESULTS]2[/TOOL_RESULTS]"
+ },
+ {
+  "name": "parts",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "c"
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "x"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "y"
+   },
+   {
+    "role": "system",
+    "content": "late"
+   },
+   {
+    "role": "user",
+    "content": "[INST] é"
+   }
+  ],
+  "tools": null,
+  "effort": null,
+  "prompt": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]ab\n\nc[/INST]x\n\ny</s>[SYSTEM_PROMPT]late[/SYSTEM_PROMPT][INST][INST] é[/INST]"
+ }
+]

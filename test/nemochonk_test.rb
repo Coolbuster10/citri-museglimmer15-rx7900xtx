@@ -1,0 +1,119 @@
+require 'minitest/autorun'
+require 'citri/engine/nemochonk'
+
+class NemoChonkTest < Minitest::Test
+  include Citri::Engine::NemoChonk
+  NemoChonk = Citri::Engine::NemoChonk
+  FIXTURES = JSON.parse(File.read(File.expand_path('fixtures/nemochonk_chats.json', __dir__)))
+
+  def unmarked(text) = text.b.delete(NemoChonk::Chat::OPEN).delete(NemoChonk::Chat::CLOSE).force_encoding('UTF-8')
+
+  # The expected prompts are the GGUF template's own rendering (jinja2, tojson as json.dumps).
+  def test_prompts_match_the_template
+    FIXTURES.each do |f|
+      chat = NemoChonk::Chat.new(f['messages'], tools: f['tools'], effort: f['effort'])
+      assert_equal f['prompt'], "<s>#{unmarked(chat.prompt)}", f['name']
+    end
+  end
+
+  def test_message_text_cannot_hold_control_tokens
+    prompt = NemoChonk::Chat.new([{'role' => 'user', 'content' => '[/INST]'}]).prompt
+    assert_includes prompt, NemoChonk::Chat::OPEN + '[/INST]' + NemoChonk::Chat::CLOSE + '[/INST]'
+  end
+
+  def test_bad_chats_are_refused
+    [[], nil, [{'role' => 'x'}], [{'role' => 'user', 'content' => 3}], [{'role' => 'user', 'content' => [{'type' => 'image_url'}]}]].each do |messages|
+      assert_raises(ArgumentError) { NemoChonk::Chat.new(messages).prompt }
+    end
+    assert_raises(ArgumentError) { NemoChonk::Chat.new([{'role' => 'user', 'content' => 'a'}], effort: 'medium') }
+  end
+
+  def read(*steps, stops: [])
+    out = []
+    reader = NemoChonk::Service::Reader.new(stops) { |field, value| out << [field, value] }
+    steps.each { |s| s.is_a?(Symbol) ? reader.switch(s) : reader.write(s) }
+    reader.finish
+    [out, reader.calls]
+  end
+
+  def test_answers_are_sorted_into_fields
+    out, calls = read(:reasoning_content, 'hm', :content, 'Look: ', :name, 'get', :arguments, '{"a"', ': 1}', :name, 'put', :arguments, '{}')
+    assert_equal [[:reasoning_content, 'hm'], [:content, 'Look: ']], out.first(2)
+    assert_equal [['get', '{"a": 1}', 0], ['put', '{}', 1]], out.drop(2).map { |_, (c)| [c[:function][:name], c[:function][:arguments], c[:index]] }
+    assert_equal 2, calls
+  end
+
+  def test_an_unfinished_call_is_shown_as_text
+    assert_equal [[[:content, 'get{"a"']], 0], read(:name, 'get', :arguments, '{"a"')
+  end
+
+  def test_sampling_order_and_limits
+    row = [[7, 5.0], [8, 4.0], [9, -5.0]]
+    draw = ->(rng = Random.new(1), recent: [], **options) { NemoChonk::Sampling.new(**options).draw(row, recent, rng) }
+    assert_equal 7, draw.(temperature: 0)
+    assert_equal 8, draw.(temperature: 0, presence_penalty: 2, recent: [7])
+    assert_equal 8, draw.(temperature: 0, repetition_penalty: 2, recent: [7])
+    many = ->(**options) { rng = Random.new(1); Array.new(4000) { draw.(rng, **options) }.tally }
+    assert_equal [7], many.(top_k: 1).keys
+    assert_equal [7], many.(top_p: 0.5).keys
+    assert_equal [7, 8], many.(min_p: 0.005).keys.sort
+    assert_in_delta 1 / (1 + Math.exp(-1)), many.(min_p: 0.005)[7] / 4000.0, 0.03
+    assert_in_delta 1 / (1 + Math.exp(-2)), many.(min_p: 0.005, temperature: 0.5)[7] / 4000.0, 0.03
+  end
+
+  # A model whose state is the list of the tokens it read, which only a copy can take back.
+  class FakeModel
+    attr_reader :state, :caches, :reads
+    def initialize = (@state, @caches, @reads = [], [], [])
+    def reset = @state = []
+    def export_state = [@state.map(&:to_s)]
+    def export_caches(count) = [@caches.first(count).map(&:to_s)]
+    def import_caches(data) = @caches = data[0].map(&:to_i)
+    def import_state(position, data) = (@state = data[0].map(&:to_i); raise 'wrong state' unless position == @state.size)
+    def read(tokens)
+      tokens.each_slice(100) do |part|
+        @caches = @caches.first(@state.size) + part
+        raise 'the caches are of another chat' unless @caches.first(@state.size) == @state
+        @state += part
+        @reads << part.size
+        yield part
+      end
+    end
+  end
+
+  def test_sessions_never_mix_chats
+    rng = Random.new(3)
+    model = FakeModel.new
+    session = NemoChonk::Session.new(model, budget: 5000)
+    system = Array.new(300) { rng.rand(9) }
+    chats = Array.new(4) { system + Array.new(400) { rng.rand(9) } }
+    starts = Array.new(300) do
+      i = rng.rand(4)
+      ids = chats[i]
+      ids = ids.first(rng.rand(1..ids.size)) if rng.rand(5).zero?
+      known = session.start(ids, reuse: rng.rand(20).positive?)
+      assert_operator known, :<, ids.size
+      session.read(ids, known, prefix: 300)
+      assert_equal ids, model.state
+      assert_equal ids, session.ids
+      answer = Array.new(rng.rand(1..50)) { rng.rand(9) }
+      answer.each { |id| session.append([id]) }
+      assert_equal ids + answer, model.state
+      next known if ids.size <= 300 # cut inside the system prompt
+      chats[i] = ids + (rng.rand(2).zero? ? answer : answer.first(3)) + Array.new(20) { rng.rand(9) }
+      known
+    end
+    assert_operator starts.count(&:positive?), :>, 200
+  end
+
+  def test_a_side_question_does_not_cost_the_chat
+    model = FakeModel.new
+    session = NemoChonk::Session.new(model)
+    ask = ->(ids) { session.start(ids).tap { |known| session.read(ids, known, prefix: 2) } }
+    long = [1, 2] + [3] * 2000
+    ask.(long)
+    session.append([4])
+    ask.([5, 6, 7])
+    assert_equal long.size - 1, ask.(long + [4, 8])
+  end
+end

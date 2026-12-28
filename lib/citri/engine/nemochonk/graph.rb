@@ -53,7 +53,8 @@ module Citri
         RING = 4
         TILED = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0].freeze
         PLAIN = %w[IQ1_S IQ1_M].freeze
-        attr_reader :ctx, :arena, :layers, :state, :token
+        CANDIDATES = 1024 # tokens that the CPU samples from
+        attr_reader :ctx, :arena, :layers, :state
 
         # Layers per group: a storage buffer holds less than 4 GiB.
         def self.split(model, layers, capacity, limit: 4_000_000_000)
@@ -73,16 +74,16 @@ module Citri
         def self.stored_bytes(t) = Weights.row_size(t) * t.dims.drop(1).reduce(1, :*)
         def self.kernel_path(name) = File.join(Base::ROOT, "build/nemo/#{name}.spv")
 
-        def initialize(model, layers, capacity, work, batch: 0, embed: false, head: false)
+        def initialize(model, layers, capacity, work, batches: [], embed: false, head: false)
           @model, @layers, @capacity, @work = model, layers, capacity, work
           @words = 0
-          @kernels, @state, @constants, @stored, @kept = {}, [], {}, {}, {}
+          @kernels, @state, @caches, @constants, @stored, @kept = {}, [], [], {}, {}, {}
           @tables = File.binread(File.join(Base::ROOT, 'build/iq-tables.bin'))
           @table = reserve(@tables.bytesize / 4)
           @width = meta('embedding_length')
           @eps = bits(meta('attention.layer_norm_rms_epsilon'))
           @layer_eps = bits(meta('attention.layer_norm_epsilon'))
-          @schedules = [1, batch].reject(&:zero?).map do |tokens|
+          @schedules = [1, *batches].map do |tokens|
             @tokens, @steps = tokens, []
             schedule(embed, head)
             @steps
@@ -93,21 +94,26 @@ module Citri
         def streams = @work[:streams, 3 * @width]
         def embedding = @work[:embedding, @width / 2]
 
+        # Takes the memory. A model that does not fit fails here, before anything is read.
         def open(lifetime, profile: false)
           @ctx = Compute.create(bytes, File.binread(Graph.kernel_path('spread')), @work.ctx, profile ? 1 : 0, 0, 1, 0, nil, true)
           lifetime.defer { Compute.free(@ctx) }
           Compute.check(Compute.bind_shared_buffer(@ctx, 1, @work.ctx))
           @arena = Compute.mapped(@ctx)
+          self
+        end
+
+        def load
           @kernels.each_key do |name, *constants|
             code = File.binread(Graph.kernel_path(name))
             Compute.check(Compute.add_wave32_variant(@ctx, code, code.bytesize, constants.size, constants.pack('L*')))
           end
           load_weights
           record(@schedules[0])
-          if @schedules[1]
-            Compute.check(Compute.time_segments(@ctx))
-            Compute.check(Compute.begin_prompt(@ctx))
-            record(@schedules[1], segments: true)
+          Compute.check(Compute.time_segments(@ctx)) if @schedules[1]
+          @schedules.drop(1).each_with_index do |steps, i|
+            Compute.check(i.zero? ? Compute.begin_prompt(@ctx) : Compute.begin_extra(@ctx, i - 1))
+            record(steps, segments: true)
           end
           self
         end
@@ -116,10 +122,18 @@ module Citri
           @state.each { |offset, words| @arena[offset * 4, words * 4] = "\0" * (words * 4) }
         end
 
+        # The recurrent state, which unlike the attention caches cannot go back to an earlier
+        # position, and the first `count` positions of the caches: copies in ordinary memory.
+        def export_state = @state.map { |offset, words| @arena[offset * 4, words * 4] }
+        def export_caches(count) = @caches.map { |offset, words| @arena[offset * 4, words * count * 4] }
+
+        def import_state(data) = @state.zip(data) { |(offset, words), bytes| @arena[offset * 4, words * 4] = bytes }
+        def import_caches(data) = @caches.zip(data) { |(offset, _), bytes| @arena[offset * 4, bytes.bytesize] = bytes }
+
         # GPU milliseconds of the last run by kernel, when opened with profile (of the batch
         # with CITRI_PROFILE_PROMPT set, else of a single token).
         def times
-          steps = @schedules[ENV['CITRI_PROFILE_PROMPT'] ? 1 : 0]
+          steps = @schedules[ENV['CITRI_PROFILE_PROMPT'] ? -1 : 0]
           buffer = "\0" * (8 * steps.size)
           count = Compute.last_times(@ctx, buffer, steps.size)
           sums = Hash.new(0.0)
@@ -159,7 +173,9 @@ module Citri
           @kept[[@layer, name]] ||= reserve(words).tap { |offset| @state << [offset, words] }
         end
 
-        def cache(name, words) = @kept[[@layer, name]] ||= reserve(@capacity * words)
+        def cache(name, words)
+          @kept[[@layer, name]] ||= reserve(@capacity * words).tap { |offset| @caches << [offset, words] }
+        end
 
         # Dispatches of one stage do not read each other's results; its last one ends with a barrier.
         def stage(*dispatches)
@@ -396,13 +412,9 @@ module Citri
         def build_head
           @layer, @tokens = nil, 1
           count = tensor('output.weight').dims.last
-          blocks = count / 256
           logits = @work[:logits_out, count, rows: 1]
           stage(project('output', *reading(0), logits))
-          values, places = @work[:best_values, blocks, rows: 1], @work[:best_places, blocks, rows: 1]
-          stage(run('largest', blocks, logits, count, 256, 0, values, places))
-          @token = @work[:token, 1, rows: 1]
-          stage(run('largest', 1, values, blocks, blocks, places, @work[:best, 1, rows: 1], @token))
+          stage(run('candidates', 1, logits, count, CANDIDATES, @work[:candidates, 2 + 2 * CANDIDATES, rows: 1]))
         end
 
         def load_weights
@@ -417,8 +429,8 @@ module Citri
           end
         end
 
-        def read(io, t, from, size)
-          io.pread(size, t.offset + from).tap { |data| raise EOFError unless data.bytesize == size }
+        def read(io, t, from, size, buffer = +'')
+          io.pread(size, t.offset + from, buffer).tap { |data| raise EOFError unless data.bytesize == size }
         end
 
         # Packs in ordinary memory: the arena is write-combined, fast only in sequence. The file's
@@ -427,12 +439,12 @@ module Citri
           row = Weights.row_size(t)
           rows = t.dims.drop(1).reduce(1, :*)
           chunk = [32 * 1024**2 / row / 4 * 4, 4].max
-          packed = "\0" * (chunk * row)
+          packed, buffer = "\0" * ([chunk, rows].min * row), +''
           at = 0
           (0...rows).step(chunk) do |start|
             count = [chunk, rows - start].min
             size = count * row
-            data = read(io, t, start * row, size)
+            data = read(io, t, start * row, size, buffer)
             io.advise(:dontneed, t.offset + start * row, size)
             case mode
             when :half

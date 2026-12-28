@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+// What the CPU samples from: the greedy token, then up to `limit` of the likeliest tokens with
+// their logits, in no order. A histogram of the distance to the largest logit says how far down
+// they reach: whole steps of an eighth, down to 32 below, where a token's share is under 1e-13.
+layout(local_size_x=1024) in;
+layout(push_constant) uniform Params { uint x,count,limit,outvec; } p; // out: number, greedy token, pairs
+shared uint histogram[256];
+shared float largest[33];
+shared uint places[33];
+shared uint cut,used;
+void main() {
+    uint tid=gl_LocalInvocationIndex;
+    float best=uintBitsToFloat(0xff800000u); uint at=0xffffffffu;
+    for(uint i=tid;i<p.count;i+=1024) { float v=readf(p.x+i); if(v>best) { best=v; at=i; } }
+    float top=subgroupMax(best);
+    uint place=subgroupMin(best==top ? at : 0xffffffffu);
+    if(subgroupElect()) { largest[gl_SubgroupID]=top; places[gl_SubgroupID]=place; }
+    if(tid<256) histogram[tid]=0;
+    barrier();
+    top=largest[0]; place=places[0];
+    for(uint s=1;s<gl_NumSubgroups;s++) if(largest[s]>top || (largest[s]==top && places[s]<place)) { top=largest[s]; place=places[s]; }
+    for(uint i=tid;i<p.count;i+=1024) { float d=(top-readf(p.x+i))*8; if(d<256) atomicAdd(histogram[uint(d)],1); }
+    barrier();
+    if(tid==0) {
+        uint n=histogram[0],d=1;
+        while(d<256 && n+histogram[d]<=p.limit) n+=histogram[d++];
+        cut=d; used=0;
+    }
+    barrier();
+    for(uint i=tid;i<p.count;i+=1024) {
+        float v=readf(p.x+i);
+        if((top-v)*8<float(cut)) {
+            uint n=atomicAdd(used,1);
+            if(n<p.limit) { a[p.outvec+2+2*n]=i; put(p.outvec+3+2*n,v); }
+        }
+    }
+    barrier();
+    if(tid==0) { a[p.outvec]=min(used,p.limit); a[p.outvec+1]=place; }
+}

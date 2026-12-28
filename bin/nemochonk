@@ -1,0 +1,69 @@
+#!/usr/bin/env ruby
+# Serves NemoChonk Nano over HTTP, with the options that AIMD passes on.
+require 'digest'
+require 'ipaddr'
+require 'optparse'
+
+root = File.expand_path('..', __dir__)
+gems, core = %w[../gems ../core/lib].map { |path| File.expand_path(path, root) }
+Gem.paths = {'GEM_PATH' => [gems, *Gem.path].join(':')} if File.directory?(gems)
+$LOAD_PATH.unshift(File.join(root, 'lib'), core)
+
+host, port, keys, options = '127.0.0.1', 8080, nil, {}
+parser = OptionParser.new do |o|
+  o.banner = 'Usage: nemochonk --model FILE [--listen HOST:PORT] [options]'
+  o.on('--model FILE', 'NemoChonk GGUF (required)') { |v| options[:model] = v }
+  o.on('--listen HOST:PORT', /\A(\[[0-9a-fA-F:.]+\]|[^:\s]+):(\d{1,5})\z/, "default #{host}:#{port}") { |_, h, p| host, port = h.delete('[]'), p.to_i }
+  o.on('--context-size N', Integer, 'in tokens, default 65536') { |v| options[:context_size] = v }
+  o.on('--model-id NAME', 'as the API reports it') { |v| options[:model_id] = v }
+  o.on('--chat-cache MIB', Integer, 'memory for chats that are not the current one, default 256') { |v| options[:chat_cache_mib] = v }
+  o.on('--api-key-file FILE', 'requires one of its keys, one per line') { |v| keys = File.readlines(v, chomp: true).map(&:strip).reject(&:empty?) }
+end
+# A web page can make its own name point to this computer. Only requests to a local name are
+# answered, unless the owner opened the server to others.
+local = lambda do |authority|
+  name = authority.to_s[/\A(\[[^\]]+\]|[^:]+)(:\d+)?\z/, 1].to_s.delete('[]')
+  name.casecmp?('localhost') || IPAddr.new(name).loopback?
+rescue IPAddr::Error
+  false
+end
+
+begin
+  parser.parse!
+  abort parser.to_s unless ARGV.empty? && options[:model]
+  abort 'the API key file holds no key' if keys&.empty?
+  abort 'the context size must be positive' if options[:context_size] && !options[:context_size].positive?
+
+  require 'puma'
+  require 'puma/server'
+  require 'citri/engine/nemochonk'
+
+  stop = Thread::Queue.new
+  %w[INT TERM].each do |signal|
+    trap(signal) do
+      Thread.new { sleep 3; exit!(0) } # whatever a GPU job is still doing
+      stop << signal
+    end
+  end
+  started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  service = Citri::Engine::NemoChonk::Service.new(options.delete(:model), **options)
+  digests = keys&.map { |key| Digest::SHA256.digest(key) }
+  private = local.(host.include?(':') ? "[#{host}]" : host)
+  app = lambda do |env|
+    next [400, {'content-type' => 'text/plain'}, ['Only requests to a local address are answered']] if private && !local.(env['HTTP_HOST'])
+    given = env['HTTP_AUTHORIZATION'].to_s[/\ABearer\s+(.+)\z/i, 1].to_s.strip
+    if digests && env['PATH_INFO'] != '/health' && !digests.include?(Digest::SHA256.digest(given))
+      next [401, {'content-type' => 'application/json'}, ['{"error":{"message":"Invalid API Key","type":"authentication_error"}}']]
+    end
+    service.call(env)
+  end
+  server = Puma::Server.new(app, nil, min_threads: 1, max_threads: 8, force_shutdown_after: 1)
+  server.add_tcp_listener(host, port)
+  server.run
+  warn format('nemochonk: ready on port %d after %.1f s', port, Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+  stop.pop
+  server.stop(true)
+  exit!(0) # the memory goes with the process
+rescue OptionParser::ParseError, ArgumentError, SystemCallError, RuntimeError => e
+  abort "nemochonk: #{e.message}"
+end

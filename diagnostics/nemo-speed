@@ -1,0 +1,53 @@
+#!/usr/bin/env ruby
+# nemo-speed MODEL TOKENS.bin [COUNT]: reads the tokens in batches, then writes 40. With
+# CITRI_PROFILE_PROMPT=1, also the GPU time of the last batch by kernel.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'citri/engine/nemochonk/model'
+include Citri::Engine::NemoChonk
+now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+tokens = File.binread(ARGV[1]).unpack('l<*').first((ARGV[2] || 1 << 30).to_i)
+model = Model.new(ARGV[0], (ENV['CTX'] || 65_536).to_i, batches: (ENV['BATCHES'] || '128,256').split(',').map(&:to_i))
+puts format('%.0f MiB', model.bytes / 1048576.0)
+token = nil
+(tokens.each_slice(512).to_a + [tokens.last(128), tokens.last(20)]).each do |part|
+  t = now.()
+  token = model.read(part)
+  seconds = now.() - t
+  puts format('%4d tokens in %.0f ms, %.0f tok/s', part.size, seconds * 1e3, part.size / seconds)
+end
+if ENV['CITRI_PROFILE_PROMPT']
+  sums = Hash.new(0.0)
+  model.graphs.each { |g| g.times.each { |k, ms| sums[k] += ms } }
+  puts format('GPU %.0f ms', sums.values.sum)
+  sums.sort_by { |_, ms| -ms }.first(26).each { |k, ms| puts format('%8.1f  %s', ms, k) }
+end
+write = lambda do
+  out = []
+  t = now.()
+  40.times { out << token; token = model.read([token]) }
+  puts format('writing after it: %.2f tok/s', 40 / (now.() - t))
+  out
+end
+time = lambda do |label, &work|
+  t = now.()
+  result = work.call
+  puts format('%s: %.1f ms', label, (now.() - t) * 1e3)
+  result
+end
+start = [model.position, token]
+state = time.('copy the state') { model.export_state }
+first = write.()
+token = start[1]
+time.('go back to it') { model.import_state(start[0], state) }
+caches = time.('copy the attention caches') { model.export_caches(start[0]) }
+puts format('%.0f + %.0f MiB', state.flatten.sum(&:bytesize) / 1048576.0, caches.flatten.sum(&:bytesize) / 1048576.0)
+second = write.()
+model.reset
+token = start[1]
+time.('copy the chat back') { model.import_caches(caches); model.import_state(start[0], state) }
+third = write.()
+same = first == second && second == third
+puts "the same text from all three: #{same}"
+p model.candidates.first(4), model.candidates.size
+model.close
+exit 1 unless same
