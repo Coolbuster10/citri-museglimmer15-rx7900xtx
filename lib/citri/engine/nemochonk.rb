@@ -105,6 +105,7 @@ module Citri
             thought += 1 if thinking
             thinking = id == @think || thinking && id != @end_think
             timings.record_token
+            @session.spare if (timings.predicted_n % 32).zero?
             if Base::Vocab.eog?(@vocab, id) || !write(reader, id, prepared.chat)
               finish = 'stop'
               break

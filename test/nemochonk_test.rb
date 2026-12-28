@@ -152,9 +152,15 @@ class NemoChonkTest < Minitest::Test
   end
 
   def test_sessions_never_mix_chats
-    rng = Random.new(3)
+    [3, 4, 5].each { |seed| assert_operator reused(seed, -> { 1 << 30 }), :>, 200 }
+    [6, 7, 8].each { |seed| rng = Random.new(seed); reused(seed, -> { rng.rand(-1500..6000) }) }
+  end
+
+  # How many of 300 random requests found a part of their chat.
+  def reused(seed, room)
+    rng = Random.new(seed)
     model = FakeModel.new
-    session = NemoChonk::Session.new(model, budget: 5000)
+    session = NemoChonk::Session.new(model, budget: 5000, room: room)
     system = Array.new(300) { rng.rand(9) }
     chats = Array.new(4) { system + Array.new(400) { rng.rand(9) } }
     starts = Array.new(300) do
@@ -173,7 +179,7 @@ class NemoChonkTest < Minitest::Test
       chats[i] = ids + (rng.rand(2).zero? ? answer : answer.first(3)) + Array.new(20) { rng.rand(9) }
       known
     end
-    assert_operator starts.count(&:positive?), :>, 200
+    starts.count(&:positive?)
   end
 
   def test_no_chat_is_kept_when_memory_is_short
@@ -189,6 +195,27 @@ class NemoChonkTest < Minitest::Test
     ask.([5, 6, 7])
     assert_equal 0, ask.(long)
     assert_equal long, model.state
+  end
+
+  def test_kept_chats_and_old_copies_go_when_memory_gets_short
+    model = FakeModel.new
+    room = 1 << 30
+    session = NemoChonk::Session.new(model, room: -> { room })
+    ask = ->(ids) { session.start(ids).tap { |known| session.read(ids, known, prefix: 2) } }
+    held = -> { session.instance_variable_get(:@checkpoints).keys.sort }
+    long = [1, 2] + [3] * 2000
+    ask.(long)
+    ask.(long + [4] * 10)
+    ask.(long + [4] * 20)
+    assert_equal [2, 2011, 2021], held.()
+    ask.([5, 6, 7])
+    room = -1
+    session.spare
+    assert_equal 0, ask.(long)
+    ask.(long + [4] * 10)
+    assert_equal [2, 2011], held.()
+    assert_equal 2011, ask.(long + [4] * 9 + [8, 8])
+    assert_equal long + [4] * 9 + [8, 8], model.state
   end
 
   def test_working_buffers_of_a_set_share_their_place_with_other_sets

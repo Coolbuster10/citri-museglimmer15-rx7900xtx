@@ -19,12 +19,19 @@ module Citri
           @ids, @checkpoints, @chats = [], {}, []
         end
 
+        # Gives the memory of kept chats back when it is short, the oldest first.
+        def spare
+          forget(@chats.first) while @chats.any? && @room.call.negative?
+        end
+
         # Makes the model ready to read ids[n..], of which there is at least one; returns n.
         def start(ids, reuse: true)
+          spare
           common = reuse ? Session.common(@ids, ids) : 0
           known = known_until(common, ids.size)
           other = (@chats.select { |c| c.ids.size < ids.size && ids[0, c.ids.size] == c.ids }.max_by { |c| c.ids.size } if reuse)
           other = nil if other && other.ids.size < known + GAIN
+          @chats.delete_if { |c| c.equal?(other) } # `keep` must not make room by forgetting this one
           keep if other || @ids.size - known > GAIN && common < @ids.size / 2
           return fetch(other) if other
           return known if known == @ids.size
@@ -81,13 +88,26 @@ module Citri
 
         def forget_after(count)
           @ids = @ids.first(count)
-          @checkpoints.delete_if { |n, _| n > count }
+          @checkpoints.keys.each { |n| drop(n) if n > count }
+        end
+
+        # Gives the memory of a copy back at once, not when Ruby next looks for garbage, unless a kept chat uses it.
+        def drop(count)
+          state = @checkpoints.delete(count)
+          state.flatten.each(&:clear) if @chats.none? { |c| c.state.equal?(state) }
+        end
+
+        def forget(chat)
+          @chats.delete_if { |c| c.equal?(chat) }
+          chat.caches.flatten.each(&:clear)
+          chat.state.flatten.each(&:clear) if @checkpoints.each_value.none? { |state| state.equal?(chat.state) }
         end
 
         def checkpoint(prefix)
-          @checkpoints[@ids.size] = @model.export_state
           recent = @checkpoints.keys.sort - [prefix]
-          @checkpoints.delete(recent.first) if recent.size >= CHECKPOINTS
+          # When memory is short, the one that is made now has to do.
+          recent.first([recent.size + 1 - (@room.call.positive? ? CHECKPOINTS - 1 : 1), 0].max).each { |n| drop(n) }
+          @checkpoints[@ids.size] = @model.export_state
         end
 
         # Keeps the chat up to its last checkpoint: what was written after it is often sent back
@@ -95,20 +115,20 @@ module Citri
         def keep
           count = @checkpoints.keys.max or return
           return if count < GAIN
-          @chats.shift while @chats.any? && @room.call < size_of(count)
+          forget(@chats.first) while @chats.any? && @room.call < size_of(count)
           return if @room.call < size_of(count)
           chat = Chat.new(@ids.first(count), @checkpoints[count], @model.export_caches(count))
           @chats.reject! { |c| c.ids.size <= count && chat.ids[0, c.ids.size] == c.ids }
           @chats << chat
-          @chats.shift while @chats.sum(&:bytes) > @budget
+          forget(@chats.first) while @chats.sum(&:bytes) > @budget
         end
 
         def size_of(count) = @checkpoints[count].flatten.sum(&:bytesize) + count * @model.bytes_per_token
 
         def fetch(chat)
-          @chats.delete(chat)
           @model.import_caches(chat.caches)
           @model.import_state(chat.ids.size, chat.state)
+          @checkpoints.delete_if { |_, state| state.equal?(chat.state) } # so that it is not cleared with the others
           forget_after(Session.common(@ids, chat.ids)) # what both begin with, such as the system prompt
           @ids = chat.ids.dup
           @checkpoints[@ids.size] = chat.state
