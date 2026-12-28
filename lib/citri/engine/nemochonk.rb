@@ -17,7 +17,8 @@ module Citri
           def prompt_tokens = ids.size
         end
 
-        def initialize(path, context_size: 65_536, model_id: nil, chat_cache_mib: 256)
+        def initialize(path, context_size: 65_536, model_id: nil, reasoning: nil, chat_cache_mib: 256)
+          @reasoning = reasoning
           @model = Model.new(path, context_size)
           @context_size = context_size
           metadata = @model.gguf.metadata
@@ -41,7 +42,7 @@ module Citri
           {model_path: File.basename(@model.gguf.path), modalities: {vision: false, audio: false, video: false},
            chat_template: @model.gguf.metadata['tokenizer.chat_template'],
            chat_template_caps: {reasoning_effort_levels: Chat::EFFORTS},
-           default_generation_settings: {n_ctx: @context_size, params: @defaults.merge(seed: -1, n_predict: -1)}}
+           default_generation_settings: {n_ctx: @context_size, params: @defaults.merge(reasoning_effort: @reasoning || 'high', seed: -1, n_predict: -1)}}
         end
 
         def prepare(request)
@@ -57,7 +58,7 @@ module Citri
           settings = data.fetch('chat_template_kwargs', nil) || {}
           raise ArgumentError, 'expected a chat_template_kwargs object' unless settings.is_a?(Hash)
           chat = Chat.new(data['messages'], tools: data['tools'], tool_choice: data['tool_choice'],
-                          effort: data['reasoning_effort'] || settings['reasoning_effort'])
+                          effort: data['reasoning_effort'] || settings['reasoning_effort'] || @reasoning)
           ids = Base::Chat.tokens(@vocab, @specials, chat.prompt)
           Prepared.new(ids, sampling, true, ids.index(@instruction)&.succ)
         end

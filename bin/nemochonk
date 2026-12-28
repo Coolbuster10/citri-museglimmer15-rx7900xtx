@@ -16,6 +16,7 @@ parser = OptionParser.new do |o|
   o.on('--listen HOST:PORT', /\A(\[[0-9a-fA-F:.]+\]|[^:\s]+):(\d{1,5})\z/, "default #{host}:#{port}") { |_, h, p| host, port = h.delete('[]'), p.to_i }
   o.on('--context-size N', Integer, 'in tokens, default 65536') { |v| options[:context_size] = v }
   o.on('--model-id NAME', 'as the API reports it') { |v| options[:model_id] = v }
+  o.on('--reasoning LEVEL', %w[low high max], 'for requests that do not say it, default high') { |v| options[:reasoning] = v }
   o.on('--chat-cache MIB', Integer, 'memory for chats that are not the current one, default 256') { |v| options[:chat_cache_mib] = v }
   o.on('--api-key-file FILE', 'requires one of its keys, one per line') { |v| keys = File.readlines(v, chomp: true).map(&:strip).reject(&:empty?) }
 end
