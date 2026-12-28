@@ -1,0 +1,11 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint partial,parts,outvec,quant; } p;
+void main() {
+    uint i=32*gl_WorkGroupID.x+gl_LocalInvocationID.x;
+    float v=0;
+    for(uint k=0;k<p.parts;k++) v+=readf(p.partial+k*4096+i);
+    put(p.outvec+i,v);
+    quantize(p.quant+10*gl_WorkGroupID.x,v);
+}

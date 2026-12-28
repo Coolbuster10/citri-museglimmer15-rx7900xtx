@@ -1,0 +1,20 @@
+#version 460
+#include "common.glsl"
+// Stores a token's key and value (256 each) and its indexer key (128, layer-normed) as binary16.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint k,v,kcache,vcache,position,index,index_cache,scale,bias,eps; } p;
+void main() {
+    uint lane=gl_LocalInvocationID.x,t=w[p.position];
+    [[unroll]] for(uint b=0;b<4;b++) {
+        uint i=32*b+lane;
+        w[p.kcache+128*t+i]=packHalf2x16(vec2(readf(p.k+2*i),readf(p.k+2*i+1)));
+        w[p.vcache+128*t+i]=packHalf2x16(vec2(readf(p.v+2*i),readf(p.v+2*i+1)));
+    }
+    vec4 x;
+    [[unroll]] for(uint j=0;j<4;j++) x[j]=readf(p.index+4*lane+j);
+    x-=subgroupAdd(dot(x,vec4(1)))/128.0;
+    x*=inversesqrt(subgroupAdd(dot(x,x))/128.0+uintBitsToFloat(p.eps));
+    [[unroll]] for(uint j=0;j<4;j++) x[j]=x[j]*readf(p.scale+4*lane+j)+readf(p.bias+4*lane+j);
+    w[p.index_cache+64*t+2*lane]=packHalf2x16(x.xy);
+    w[p.index_cache+64*t+2*lane+1]=packHalf2x16(x.zw);
+}

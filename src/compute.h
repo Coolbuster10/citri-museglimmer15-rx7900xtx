@@ -22,7 +22,7 @@ int citri_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t 
 int citri_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citri_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave);
 int citri_add_kernel(Compute *c, const uint32_t *code, size_t length);
-int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes);
+int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int direct);
 uint32_t citri_mapped_bytes(Compute *c);
 void *citri_mapped(Compute *c);
 const char *citri_device_name(Compute *c);

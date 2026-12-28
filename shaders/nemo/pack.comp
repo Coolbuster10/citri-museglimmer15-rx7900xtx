@@ -1,0 +1,6 @@
+#version 460
+#include "common.glsl"
+// Quantizes a projection's input.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint x,quant; } p;
+void main() { quantize(p.quant+10*gl_WorkGroupID.x,readf(p.x+32*gl_WorkGroupID.x+gl_LocalInvocationID.x)); }

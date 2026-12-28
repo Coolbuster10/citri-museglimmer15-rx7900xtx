@@ -1,0 +1,14 @@
+#version 460
+#include "common.glsl"
+// Gate, RMS norm per 64-wide head, weight, quantize. One workgroup per head.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint x,gate,weight,eps,quant; } p;
+void main() {
+    uint i=64*gl_WorkGroupID.x+gl_LocalInvocationID.x;
+    vec2 g=vec2(readf(p.gate+i),readf(p.gate+i+32));
+    vec2 v=vec2(readf(p.x+i),readf(p.x+i+32))*(g/(1.0+exp(-g)));
+    v*=inversesqrt(subgroupAdd(dot(v,v))/64.0+uintBitsToFloat(p.eps));
+    v*=vec2(readf(p.weight+i),readf(p.weight+i+32));
+    quantize(p.quant+20*gl_WorkGroupID.x,v.x);
+    quantize(p.quant+20*gl_WorkGroupID.x+10,v.y);
+}

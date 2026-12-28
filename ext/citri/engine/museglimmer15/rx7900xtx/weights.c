@@ -52,6 +52,16 @@ static VALUE bf16_planes(VALUE self, VALUE src, VALUE dest, VALUE count) {
     return Qnil;
 }
 
+// Halves F32 values that hold BF16 ones; false when one does not.
+static VALUE exact_bf16(VALUE self, VALUE input, VALUE output, VALUE count) {
+    size_t n = NUM2SIZET(count);
+    const uint32_t *src = citri_buffer_input(input, product(sizeof(*src), n));
+    uint16_t *dst = citri_buffer_output(output, product(sizeof(*dst), n));
+    uint32_t lost = 0;
+    for (size_t i = 0; i < n; i++) { lost |= src[i] & 0xffff; dst[i] = src[i] >> 16; }
+    return lost ? Qfalse : Qtrue;
+}
+
 static VALUE compact(VALUE self, VALUE format, VALUE input, VALUE output, VALUE cols, VALUE rows) {
     enum ggml_type type = weight_type(format);
     int c = NUM2INT(cols), r = NUM2INT(rows);
@@ -114,6 +124,7 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "dequantize", dequantize, 4);
     rb_define_singleton_method(mod, "ggml_fp32_to_fp16_row", fp16_row, 3);
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
+    rb_define_singleton_method(mod, "exact_bf16", exact_bf16, 3);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "row_strips", strips, 4);
     rb_define_singleton_method(mod, "map_weights", map, 2);

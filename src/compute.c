@@ -188,7 +188,9 @@ static VkResult check_budget(Compute *c, uint32_t type, VkDeviceSize size) {
 // CPU-written arenas and readback spans live in system memory: the arena is
 // copied to device memory by citri_upload, so staging it in VRAM would hold a
 // second copy there while it loads, and the CPU writes cached memory faster.
-static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
+// A direct arena is what the shaders read: an integrated GPU has no other memory to
+// copy it to. The CPU writes it through write-combining, so it should not read it.
+static VkResult create_mapped_buffer(Compute *c,uint32_t bytes,int direct) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -206,7 +208,7 @@ static VkResult create_mapped_buffer(Compute *c,uint32_t bytes) {
         if (mem.memoryHeaps[mem.memoryTypes[j].heapIndex].size < req.size) continue;
         int local=(properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)!=0;
         int cached=(properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
-        int score=2*cached + !local;
+        int score=direct ? 2*local + !cached : 2*cached + !local;
         if (score>best) { i=j; best=score; }
     }
     if (i == mem.memoryTypeCount) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -319,7 +321,7 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
     return rc;
 }
 
-int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int direct) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -417,7 +419,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    CHECK(create_mapped_buffer(c,bytes));
+    CHECK(create_mapped_buffer(c,bytes,direct));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
     VkDescriptorSetLayoutBinding binding[8];
@@ -444,6 +446,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    if (direct) { c->local_buffer = c->buffer; c->borrows_local = 1; }
     if (workspace_bytes) {
         if (parent) {
             if (parent->workspace_bytes != workspace_bytes) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
@@ -978,7 +981,7 @@ int citri_compact_staging(Compute *c,const uint64_t *ranges,uint32_t count) {
     c->buffer=VK_NULL_HANDLE;
     c->memory=VK_NULL_HANDLE;
     c->mapped=NULL;
-    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes);
+    VkResult rc=create_mapped_buffer(c,bytes+c->host_table_bytes,0);
     if (rc==VK_SUCCESS)
         for (uint32_t i=0;i<count;i++)
             if (!(spans[i].device>>32))

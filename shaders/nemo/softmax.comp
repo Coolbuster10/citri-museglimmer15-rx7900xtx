@@ -1,0 +1,13 @@
+#version 460
+#include "common.glsl"
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint x,position,limit; } p;
+void main() {
+    uint at=p.x+gl_WorkGroupID.x*p.limit,n=min(w[p.position]+1,p.limit),lane=gl_LocalInvocationID.x;
+    float top=uintBitsToFloat(0xff800000u),sum=0;
+    for(uint i=lane;i<n;i+=32) top=max(top,readf(at+i));
+    top=subgroupMax(top);
+    for(uint i=lane;i<n;i+=32) sum+=exp(readf(at+i)-top);
+    float inv=1.0/subgroupAdd(sum);
+    for(uint i=lane;i<n;i+=32) put(at+i,exp(readf(at+i)-top)*inv);
+}

@@ -1,0 +1,35 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// One row product per WIDTH lanes: outvec = matrix * x, for GGUF formats 32+type
+// (lane-packed, see compact_dot.glsl) and BF16_RAW. WIDTH is 32 for wide inputs and 8
+// for the latent width, whose rows hold 24 blocks. With `ids`, workgroup layer z reads
+// expert ids[z] of matrices `stride` words apart (and input z when own_input is set).
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(constant_id=0) const uint FORMAT=1;
+layout(constant_id=1) const uint WIDTH=32;
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,weight,rows,add,ids,stride,own_input,tables; } p;
+#include "../tile_dot.glsl"
+
+void main() {
+    uint lane=gl_LocalInvocationID.x%WIDTH;
+    uint group=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint row=(128/WIDTH)*group+gl_LocalInvocationID.x/WIDTH;
+    if(row>=p.rows) return;
+    uint slot=gl_WorkGroupID.z, blocks=p.cols/32;
+    uint weight=p.weight+(p.ids!=0 ? w[p.ids+slot]*p.stride : 0);
+    uint from=p.own_input!=0 ? slot : 0;
+    xbase=p.x+from*p.cols;
+    float sum=0;
+    for(uint i=lane;i<blocks;i+=WIDTH) {
+        uint index=row*blocks+i, q=p.qx+(from*blocks+i)*10;
+        sum+=block_dot(weight,FORMAT,row,32*i,index%32,index/32,q,FORMAT>=32 ? uintBitsToFloat(w[q]) : 1.0);
+    }
+    float v=WIDTH==8 ? subgroupClusteredAdd(sum,8) : subgroupClusteredAdd(sum,32);
+    if(lane==0) {
+        if(p.add!=0) v+=uintBitsToFloat(w[p.add+row]);
+        w[p.outvec+slot*p.rows+row]=floatBitsToUint(v);
+    }
+}

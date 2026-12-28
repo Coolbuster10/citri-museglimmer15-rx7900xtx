@@ -1,0 +1,10 @@
+#version 460
+#include "common.glsl"
+// Feed-forward activation: relu(16 tanh(x/16))^2, quantized for the down projection.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint x,quant; } p;
+void main() {
+    uint block=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    float v=max(16.0*tanh(readf(p.x+32*block+gl_LocalInvocationID.x)/16.0),0.0);
+    quantize(p.quant+10*block,v*v);
+}
