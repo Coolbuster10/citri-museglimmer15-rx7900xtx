@@ -1,0 +1,41 @@
+#version 460
+#define EMIT
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// A batch's up projections and activations, expert by expert: a workgroup decodes 32 rows
+// of expert z once and multiplies them with the latent inputs of all its jobs, eight at a
+// time. relu(16 tanh(x/16))^2 of the 32 rows is one block of the down projection's input.
+layout(local_size_x=256) in;
+layout(constant_id=1) const uint FORMAT=1;
+layout(push_constant) uniform Params { uint quant,outvec,cols,weight,rows,stride,used,starts,jobs,tables; } p;
+#define ACTIVATIONS a
+#include "../tile_dot.glsl"
+#define JOBS 8
+shared float values[32*JOBS];
+void main() {
+    uint tid=gl_LocalInvocationIndex,lane=tid%8,row=tid/8,expert=gl_WorkGroupID.z,blocks=p.cols/32;
+    uint first=a[p.starts+expert],last=a[p.starts+expert+1];
+    if(first==last) return;
+    QuantBlock block[3];
+    [[unroll]] for(uint i=0;i<3;i++)
+        load_quant_block(p.weight+expert*p.stride,FORMAT-32,(32*gl_WorkGroupID.x+row)*blocks+8*i+lane,block[i]);
+    for(uint at=first;at<last;at+=JOBS) {
+        [[unroll]] for(uint j=0;j<JOBS;j++) {
+            uint job=a[p.jobs+min(at+j,last-1)],x=p.quant+job/p.used*blocks*10;
+            float sum=0;
+            [[unroll]] for(uint i=0;i<3;i++) {
+                uint q=x+(8*i+lane)*10;
+                sum+=quant_dot(block[i],FORMAT-32,q,readf(q));
+            }
+            sum=subgroupClusteredAdd(sum,8);
+            if(lane==0) values[32*j+row]=sum;
+        }
+        barrier();
+        uint j=gl_SubgroupID;
+        float v=max(16.0*tanh(values[32*j+gl_SubgroupInvocationID]/16.0),0.0);
+        v*=v;
+        if(at+j<last) emit(p.outvec,a[p.jobs+at+j]*(p.rows/32)+gl_WorkGroupID.x,v);
+        barrier();
+    }
+}

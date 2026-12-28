@@ -1,17 +1,18 @@
 #version 460
+#define EMIT
 #include "common.glsl"
-// Weighted sum of the experts' outputs, RMS norm, quantized. One workgroup.
+// Weighted sum of a token's expert outputs, RMS norm, as projection input.
 layout(local_size_x=32) in;
 layout(push_constant) uniform Params { uint x,width,used,weights,norm,eps,quant; } p;
 void main() {
-    uint lane=gl_LocalInvocationID.x,blocks=p.width/32;
+    uint lane=gl_LocalInvocationID.x,blocks=p.width/32,job=TOKEN*p.used;
     float v[24],ss=0;
     for(uint b=0;b<blocks;b++) v[b]=0;
-    for(uint s=0;s<p.used;s++) {
+    for(uint s=job;s<job+p.used;s++) {
         float g=readf(p.weights+s);
         for(uint b=0;b<blocks;b++) v[b]+=g*readf(p.x+s*p.width+32*b+lane);
     }
     for(uint b=0;b<blocks;b++) ss+=v[b]*v[b];
     float inv=inversesqrt(subgroupAdd(ss)/float(p.width)+uintBitsToFloat(p.eps));
-    for(uint b=0;b<blocks;b++) quantize(p.quant+10*b,v[b]*inv*readf(p.norm+32*b+lane));
+    for(uint b=0;b<blocks;b++) emit(p.quant,TOKEN*blocks+b,v[b]*inv*weightf(p.norm+32*b+lane));
 }

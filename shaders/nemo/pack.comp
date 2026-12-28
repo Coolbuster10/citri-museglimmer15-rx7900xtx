@@ -1,6 +1,10 @@
 #version 460
+#define EMIT
 #include "common.glsl"
-// Quantizes a projection's input.
+// A projection's input from floats.
 layout(local_size_x=32) in;
 layout(push_constant) uniform Params { uint x,quant; } p;
-void main() { quantize(p.quant+10*gl_WorkGroupID.x,readf(p.x+32*gl_WorkGroupID.x+gl_LocalInvocationID.x)); }
+void main() {
+    uint block=gl_WorkGroupID.z*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    emit(p.quant,block,readf(p.x+32*block+gl_LocalInvocationID.x));
+}

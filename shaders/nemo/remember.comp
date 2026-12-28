@@ -1,0 +1,10 @@
+#version 460
+#include "common.glsl"
+// Writes a batch's last RING tokens to the convolution's history.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Params { uint x,history,channels,ring; } p;
+void main() {
+    uint c=128*gl_WorkGroupID.x+gl_LocalInvocationID.x;
+    for(uint j=1;j<=min(COUNT,p.ring);j++)
+        w[p.history+((POSITION+COUNT-j)%p.ring)*p.channels+c]=a[p.x+(COUNT-j)*p.channels+c];
+}

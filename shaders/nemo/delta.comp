@@ -1,26 +1,29 @@
 #version 460
 #include "common.glsl"
-// Gated delta product: each of a head's 64 value channels owns a 128-wide state row.
-// The row decays once, takes three Householder steps, and is read with the query.
-// A workgroup is one head's half: 32 rows, one subgroup each.
+// Gated delta product: each of a head's 64 value channels owns a 128-wide state row. For
+// each token the row decays once, takes three Householder steps, and is read with the query.
+// A workgroup is half a head: 32 rows, one subgroup each.
 layout(local_size_x=1024) in;
-layout(push_constant) uniform Params { uint mixed,alpha,beta,bias,rate,state,outvec,heads; } p;
+layout(push_constant) uniform Params { uint mixed,alpha,beta,bias,rate,state,outvec,heads,channels; } p;
 void main() {
     uint lane=gl_SubgroupInvocationID,head=gl_WorkGroupID.x/2;
-    uint row=32*(gl_WorkGroupID.x%2)+gl_SubgroupID;
-    float a=readf(p.alpha+head)+readf(p.bias+head);
-    float decay=exp(readf(p.rate+head)*(max(a,0.0)+log(1.0+exp(-abs(a)))));
-    uint at=p.state+(head*64+row)*128+lane,q=p.mixed+head*128+lane;
+    uint row=32*(gl_WorkGroupID.x%2)+gl_SubgroupID,at=p.state+(head*64+row)*128+lane;
     vec4 s;
-    [[unroll]] for(uint k=0;k<4;k++) s[k]=readf(at+32*k)*decay;
-    [[unroll]] for(uint r=0;r<3;r++) {
-        uint kat=p.mixed+(p.heads*(1+r)+head)*128+lane;
-        vec4 key=vec4(readf(kat),readf(kat+32),readf(kat+64),readf(kat+96));
-        float value=readf(p.mixed+p.heads*128*4+(p.heads*r+head)*64+row);
-        float gate=1.0/(1.0+exp(-readf(p.beta+p.heads*r+head)));
-        s+=key*((value-subgroupAdd(dot(s,key)))*gate);
+    [[unroll]] for(uint k=0;k<4;k++) s[k]=weightf(at+32*k);
+    float bias=weightf(p.bias+head),rate=weightf(p.rate+head);
+    for(uint t=0;t<COUNT;t++) {
+        uint mixed=p.mixed+t*p.channels,q=mixed+head*128+lane;
+        float x=readf(p.alpha+t*p.heads+head)+bias;
+        s*=exp(rate*(max(x,0.0)+log(1.0+exp(-abs(x)))));
+        [[unroll]] for(uint r=0;r<3;r++) {
+            uint kat=mixed+(p.heads*(1+r)+head)*128+lane;
+            vec4 key=vec4(readf(kat),readf(kat+32),readf(kat+64),readf(kat+96));
+            float value=readf(mixed+p.heads*128*4+(p.heads*r+head)*64+row);
+            float gate=1.0/(1.0+exp(-readf(p.beta+(t*3+r)*p.heads+head)));
+            s+=key*((value-subgroupAdd(dot(s,key)))*gate);
+        }
+        float v=subgroupAdd(dot(s,vec4(readf(q),readf(q+32),readf(q+64),readf(q+96))));
+        if(lane==0) put(p.outvec+(t*p.heads+head)*64+row,v*0.08838834764831845);
     }
-    [[unroll]] for(uint k=0;k<4;k++) put(at+32*k,s[k]);
-    float v=subgroupAdd(dot(s,vec4(readf(q),readf(q+32),readf(q+64),readf(q+96))));
-    if(lane==0) put(p.outvec+head*64+row,v*0.08838834764831845);
+    [[unroll]] for(uint k=0;k<4;k++) w[at+32*k]=floatBitsToUint(s[k]);
 }

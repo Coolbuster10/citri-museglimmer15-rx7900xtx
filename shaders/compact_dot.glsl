@@ -1,3 +1,6 @@
+#ifndef ACTIVATIONS
+#define ACTIVATIONS w
+#endif
 #ifndef WEIGHT_DATA
 #include "private_words.glsl"
 #define WEIGHT_DATA private_words
@@ -222,12 +225,12 @@ float quant_dot(QuantBlock block,uint fmt,uint q,float scale) {
     ivec2 sums=ivec2(0),xsums=ivec2(0);
     [[unroll]] for(uint h=0;h<2;h++) {
         [[unroll]] for(uint j=0;j<4;j++) {
-            int x=int(w[q+1+4*h+j]);
+            int x=int(ACTIVATIONS[q+1+4*h+j]);
             sums[h]+=dotPacked4x8EXT(int(block.codes[4*h+j]),x);
             if(fmt==G_Q2) xsums[h]+=dotPacked4x8EXT(0x01010101,x);
         }
     }
-    return finish_quant_dot(block,fmt,scale,sums,xsums,(fmt==G_Q4 || fmt==G_Q5) ? int(w[q+9]) : 0);
+    return finish_quant_dot(block,fmt,scale,sums,xsums,(fmt==G_Q4 || fmt==G_Q5) ? int(ACTIVATIONS[q+9]) : 0);
 }
 
 float compact_dot(uint base,uint fmt,uint idx,uint q,float scale) {

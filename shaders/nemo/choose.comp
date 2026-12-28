@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+// The `limit` positions with the largest scores, in no particular but a fixed order. Four
+// histograms of eight bits find the last chosen score; ties with it go to lower lanes.
+layout(local_size_x=1024) in;
+layout(push_constant) uniform Params { uint scores,chosen,limit,from,capacity; } p;
+shared uint histogram[256];
+shared uint digit,rest,offsets[33],ties[33];
+uint key(uint at) { uint v=a[at]; return (v&0x80000000u)!=0 ? ~v : v|0x80000000u; }
+void main() {
+    uint token=p.from+TOKEN,n=POSITION+token+1,tid=gl_LocalInvocationIndex,scores=p.scores+TOKEN*p.capacity;
+    if(token>=COUNT || n<=p.limit) return;
+    uint prefix=0;
+    if(tid==0) rest=p.limit;
+    for(int shift=24;shift>=0;shift-=8) {
+        if(tid<256) histogram[tid]=0;
+        barrier();
+        for(uint i=tid;i<n;i+=1024) {
+            uint k=key(scores+i);
+            if(shift==24 || (k>>(shift+8))==prefix) atomicAdd(histogram[(k>>shift)&255],1);
+        }
+        barrier();
+        if(tid==0) {
+            uint d=255;
+            while(histogram[d]<rest) rest-=histogram[d--];
+            digit=d;
+        }
+        barrier();
+        prefix=(prefix<<8)|digit;
+        barrier();
+    }
+    // prefix is the last chosen key; `rest` of the positions that have it are chosen.
+    uint above=0,equal=0;
+    for(uint i=tid;i<n;i+=1024) { uint k=key(scores+i); above+=uint(k>prefix); equal+=uint(k==prefix); }
+    uint wave_equal=subgroupAdd(equal);
+    if(subgroupElect()) ties[gl_SubgroupID]=wave_equal;
+    barrier();
+    uint before=subgroupExclusiveAdd(equal);
+    [[unroll]] for(uint s=0;s<32;s++) if(s<gl_SubgroupID) before+=ties[s];
+    uint take=before<rest ? min(equal,rest-before) : 0;
+    uint mine=above+take,wave=subgroupAdd(mine);
+    if(subgroupElect()) offsets[gl_SubgroupID]=wave;
+    barrier();
+    uint at=subgroupExclusiveAdd(mine);
+    [[unroll]] for(uint s=0;s<32;s++) if(s<gl_SubgroupID) at+=offsets[s];
+    at+=p.chosen+TOKEN*p.limit;
+    for(uint i=tid;i<n;i+=1024) {
+        uint k=key(scores+i);
+        if(k>prefix) a[at++]=i;
+        else if(k==prefix && take>0) { a[at++]=i; take--; }
+    }
+}

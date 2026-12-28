@@ -1,0 +1,15 @@
+#version 460
+#include "common.glsl"
+// Layer norm of the token mixer's input, from which the indexer's queries are projected.
+layout(local_size_x=32) in;
+layout(push_constant) uniform Params { uint x,width,scale,bias,eps,outvec; } p;
+void main() {
+    uint lane=gl_LocalInvocationID.x,x=p.x+TOKEN*p.width;
+    float sum=0,squares=0;
+    for(uint i=lane;i<p.width;i+=32) sum+=readf(x+i);
+    float mean=subgroupAdd(sum)/float(p.width);
+    for(uint i=lane;i<p.width;i+=32) { float v=readf(x+i)-mean; squares+=v*v; }
+    float inv=inversesqrt(subgroupAdd(squares)/float(p.width)+uintBitsToFloat(p.eps));
+    uint i=32*gl_WorkGroupID.x+lane;
+    put(p.outvec+TOKEN*p.width+i,(readf(x+i)-mean)*inv*weightf(p.scale+i)+weightf(p.bias+i));
+}

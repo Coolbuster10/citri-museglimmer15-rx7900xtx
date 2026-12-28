@@ -1,41 +1,50 @@
 #!/usr/bin/env ruby
 # nemo-check-layers MODEL REFERENCE LAYER...: runs single layers on llama.cpp's own input streams
-# (l_out-N.bin, tokens.bin) and compares their output with llama.cpp's.
+# (l_out-N.bin, tokens.bin), token by token and as one batch, and compares the output.
 $LOAD_PATH.unshift File.expand_path('../lib', __dir__)
-require 'citri/engine/nemochonk/graph'
+require 'citri/engine/nemochonk/model'
 include Citri::Engine::NemoChonk
-model = GGUF.new(ARGV[0])
+gguf = GGUF.new(ARGV[0])
 ref, layers = ARGV[1], ARGV.drop(2).map(&:to_i)
 tokens = File.binread("#{ref}/tokens.bin").unpack('l<*')
 width = 3072
+size = 12 * width
 planar = ->(data) { v = data.unpack('e*'); [0, 1, 2].flat_map { |s| Array.new(width) { |i| v[3 * i + s] } } }
-embed = model.tensors.fetch('token_embd.weight')
-rows = tokens.map { |t| File.binread(model.path, 2 * width, embed.offset + 2 * width * t).unpack('v*').map { |x| x << 16 }.pack('L*').unpack('e*') }
+streams = ->(layer) { data = File.binread("#{ref}/l_out-#{layer}.bin"); tokens.each_index.map { |t| planar.(data[t * size, size]) } }
+embed = gguf.tensors.fetch('token_embd.weight')
 failed = false
 layers.each do |layer|
-  life = Compute::Lifetime.new
-  graph = Graph.new(model, [layer], 256)
-  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  graph.open(lifetime: life)
-  loaded = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
-  output = File.binread("#{ref}/l_out-#{layer}.bin")
-  input = File.binread("#{ref}/l_out-#{layer - 1}.bin") if layer.positive?
-  size = 12 * width
-  errors = tokens.each_index.map do |t|
-    before = input ? planar.(input[t * size, size]) : rows[t] * 3
-    graph.arena[graph.position * 4, 4] = [t].pack('L')
-    graph.arena[graph.streams * 4, size] = before.pack('e*')
-    Compute.check(Compute.run_chain([graph.ctx], 1, 0))
-    got, want = graph.arena[graph.streams * 4, size].unpack('e*'), planar.(output[t * size, size])
+  before = if layer.zero?
+             tokens.map { |t| File.binread(gguf.path, 2 * width, embed.offset + 2 * width * t).unpack('v*').map { |x| x << 16 }.pack('L*').unpack('e*') * 3 }
+           else
+             streams.(layer - 1)
+           end
+  want = streams.(layer)
+  model = Model.new(ARGV[0], 256, layers: [layer])
+  at = model.graphs.first.streams * 4
+  compare = lambda do |label, got|
     # Relative to what the layer changed, not to the streams it adds to.
-    change = want.zip(before).sum { |a, b| (a - b)**2 }
-    Math.sqrt(got.zip(want).sum { |a, b| (a - b)**2 } / change)
+    errors = got.each_index.map do |t|
+      Math.sqrt(got[t].zip(want[t]).sum { |a, b| (a - b)**2 } / want[t].zip(before[t]).sum { |a, b| (a - b)**2 })
+    end
+    bad = errors.any? { |e| !(e < 0.05) }
+    failed ||= bad
+    kinds = { 'ssm_a' => 'delta', 'attn_k' => 'attention', 'ffn_gate_inp' => 'experts', 'ffn_up' => 'dense' }.select { |k, _| gguf.tensors.key?("blk.#{layer}.#{k}.weight") }.values
+    puts format('layer %2d %-18s %-6s error of the update: mean %.4f max %.4f %s', layer, (kinds - (kinds.include?('delta') ? ['attention'] : [])).join('+'), label, errors.sum / errors.size, errors.max, bad ? 'DIFFERENT' : 'ok')
   end
-  bad = errors.max > 0.05 || errors.any?(&:nan?)
-  failed ||= bad
-  puts format('layer %2d %-22s %6.0f MB in %.1f s  error of the update: mean %.4f max %.4f %s', layer,
-              [model.tensors.key?("blk.#{layer}.ssm_a.weight") ? 'delta' : 'attention', model.tensors.key?("blk.#{layer}.ffn_gate_inp.weight") ? 'experts' : model.tensors.key?("blk.#{layer}.ffn_norm.weight") ? 'dense' : ''].join('+'),
-              graph.bytes / 1e6, loaded, errors.sum / errors.size, errors.max, bad ? 'DIFFERENT' : 'ok')
-  life.close
+  compare.('single', before.map do |x|
+    model.work.arena[at, size] = x.pack('e*')
+    model.run(1)
+    model.work.arena[at, size].unpack('e*')
+  end)
+  model.reset
+  # Two batches, so that the second starts from the first one's state.
+  got = before.each_slice(20).flat_map do |part|
+    model.work.arena[at, size * part.size] = part.flatten.pack('e*')
+    model.run(part.size, batch: true)
+    model.work.arena[at, size * part.size].unpack('e*').each_slice(3 * width).to_a
+  end
+  compare.('batch', got)
+  model.close
 end
 exit 1 if failed

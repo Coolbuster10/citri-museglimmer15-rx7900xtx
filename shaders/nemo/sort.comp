@@ -1,0 +1,26 @@
+#version 460
+#include "common.glsl"
+// Lists a batch's jobs (token*used+slot) by expert: starts[e] to starts[e+1] in `jobs`.
+// The order within an expert varies, and does not matter: a job writes its own row.
+layout(local_size_x=1024) in;
+layout(push_constant) uniform Params { uint ids,experts,used,starts,jobs; } p;
+shared uint next[1024];
+void main() {
+    uint tid=gl_LocalInvocationIndex,n=COUNT*p.used;
+    next[tid]=0;
+    barrier();
+    for(uint i=tid;i<n;i+=1024) atomicAdd(next[a[p.ids+i]],1);
+    barrier();
+    if(tid==0) {
+        uint total=0;
+        for(uint e=0;e<p.experts;e++) {
+            uint count=next[e];
+            next[e]=total;
+            a[p.starts+e]=total;
+            total+=count;
+        }
+        a[p.starts+p.experts]=total;
+    }
+    barrier();
+    for(uint i=tid;i<n;i+=1024) a[p.jobs+atomicAdd(next[a[p.ids+i]],1)]=i;
+}

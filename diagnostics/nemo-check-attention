@@ -1,0 +1,57 @@
+#!/usr/bin/env ruby
+# nemo-check-attention MODEL REFERENCE/long LAYER: attention over llama.cpp's own normed input
+# (attn_norm-N.bin) for a prompt longer than 2,048 tokens, where it reads a selection.
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+require 'citri/engine/nemochonk/model'
+include Citri::Engine::NemoChonk
+class AttentionOnly < Graph
+  def schedule(*)
+    @layer = @layers.first
+    x, quant = reading(0)
+    stage(each_token('pack', @width / 32, x, quant, input: true))
+    attention([])
+  end
+end
+path, ref, layer = ARGV[0], ARGV[1], ARGV[2].to_i
+gguf = GGUF.new(path)
+input, want = File.binread("#{ref}/attn_norm-#{layer}.bin"), File.binread("#{ref}/kqv_out-#{layer}.bin")
+picks = File.binread("#{ref}/indexer_top_k-#{layer}.bin").unpack('l*').each_slice(2048).to_a
+count, batch = input.bytesize / 12_288, 512
+life = Compute::Lifetime.new
+work = Work.new(batch)
+graph = AttentionOnly.new(gguf, [layer], 65_536, work, batch: batch)
+work.open(life)
+graph.open(life)
+read, out = work[:read, 6144], work[:attention_quant, 2048]
+error = lambda do |got, row|
+  w = want[row * 16_384, 16_384].unpack('e*')
+  Math.sqrt(got.zip(w).sum { |a, b| (a - b)**2 } / w.sum { |b| b * b })
+end
+errors = []
+position = 0
+single = count - 5
+(0...single).each_slice(batch) do |rows|
+  work.arena[read * 4, rows.size * 12_288] = input[rows.first * 12_288, rows.size * 12_288]
+  work.arena[0, 8] = [position, rows.size].pack('L2')
+  Compute.check(Compute.run_chain([graph.ctx], 1, 1))
+  position += rows.size
+  rows.each_with_index.to_a.last(40).each do |row, i|
+    # Undo the matrix kernels' element order (0 2 1 3).
+    got = work.arena[(out + i * 2048) * 4, 8192].unpack('S<*').each_slice(4).flat_map { |a, b, c, d| [a, c, b, d] }
+    got = got.map { |h| s = h[15] == 1 ? -1.0 : 1.0; e = (h >> 10) & 31; m = h & 1023; s * (e.zero? ? m * 2.0**-24 : (1024 + m) * 2.0**(e - 25)) }
+    errors << [row, error.(got, row)]
+  end
+end
+puts format('batch : %d rows, positions %d to %d, error mean %.4f max %.4f', errors.size, errors.first[0], errors.last[0], errors.sum(&:last) / errors.size, errors.map(&:last).max)
+ones = (single...count).map do |row|
+  work.arena[read * 4, 12_288] = input[row * 12_288, 12_288]
+  work.arena[0, 8] = [row, 1].pack('L2')
+  Compute.check(Compute.run_chain([graph.ctx], 1, 0))
+  got = work.arena[out * 4, 5120].unpack('L*').each_slice(10).flat_map { |b| s = [b[0]].pack('L').unpack1('e'); b[1, 8].pack('L*').unpack('c*').map { |c| c * s } }
+  chosen = work.arena[work[:chosen, 2048, rows: 32] * 4, 8192].unpack('L*')
+  same = (chosen & picks[row - count]).size
+  [error.(got, row), same]
+end
+puts format('single: error mean %.4f max %.4f, the same positions chosen: %s of 2048', ones.sum(&:first) / ones.size, ones.map(&:first).max, ones.map(&:last).join(' '))
+life.close
+exit 1 if (errors.map(&:last) + ones.map(&:first)).any? { |e| !(e < 0.05) }

@@ -1,11 +1,13 @@
 #version 460
+#define EMIT
 #include "common.glsl"
+// Attention steps take `from`: the batch's token of row 0, as their working rows hold only
+// part of a batch. chosen holds a token's visible positions when it has more than `limit`.
 layout(local_size_x=32) in;
-layout(push_constant) uniform Params { uint partial,parts,outvec,quant; } p;
+layout(push_constant) uniform Params { uint partial,parts,quant,from; } p;
 void main() {
     uint i=32*gl_WorkGroupID.x+gl_LocalInvocationID.x;
     float v=0;
-    for(uint k=0;k<p.parts;k++) v+=readf(p.partial+k*4096+i);
-    put(p.outvec+i,v);
-    quantize(p.quant+10*gl_WorkGroupID.x,v);
+    for(uint k=0;k<p.parts;k++) v+=readf(p.partial+(TOKEN*p.parts+k)*4096+i);
+    emit(p.quant,(p.from+TOKEN)*128+gl_WorkGroupID.x,v);
 }

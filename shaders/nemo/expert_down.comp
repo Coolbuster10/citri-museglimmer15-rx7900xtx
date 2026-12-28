@@ -1,0 +1,27 @@
+#version 460
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+// A batch's down projections, expert by expert: four rows of expert z, decoded once.
+layout(local_size_x=128) in;
+layout(constant_id=1) const uint FORMAT=1;
+layout(push_constant) uniform Params { uint quant,outvec,cols,weight,rows,stride,used,starts,jobs,tables; } p;
+#define ACTIVATIONS a
+#include "../tile_dot.glsl"
+void main() {
+    uint lane=gl_SubgroupInvocationID,row=4*gl_WorkGroupID.x+gl_SubgroupID,expert=gl_WorkGroupID.z,blocks=p.cols/32;
+    uint first=a[p.starts+expert],last=a[p.starts+expert+1];
+    if(first==last) return;
+    QuantBlock block[4];
+    [[unroll]] for(uint i=0;i<4;i++)
+        load_quant_block(p.weight+expert*p.stride,FORMAT-32,row*blocks+32*i+lane,block[i]);
+    for(uint at=first;at<last;at++) {
+        uint job=a[p.jobs+at];
+        float sum=0;
+        [[unroll]] for(uint i=0;i<4;i++) {
+            uint q=p.quant+(job*blocks+32*i+lane)*10;
+            sum+=quant_dot(block[i],FORMAT-32,q,readf(q));
+        }
+        sum=subgroupAdd(sum);
+        if(lane==0) put(p.outvec+job*p.rows+row,sum);
+    }
+}

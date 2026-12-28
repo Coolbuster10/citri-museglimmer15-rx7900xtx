@@ -1,15 +1,17 @@
 #version 460
+#define EMIT
 #include "common.glsl"
-// Finishes the RMS norm of each read (workgroup y): float and quantized forms.
+// Finishes the RMS norm of each read (workgroup y): as floats and as projection input.
 layout(local_size_x=32) in;
 layout(push_constant) uniform Params { uint read,width,sums,weight0,weight1,eps,quant; } p;
 void main() {
     uint block=gl_WorkGroupID.x,lane=gl_LocalInvocationID.x,r=gl_WorkGroupID.y,blocks=p.width/32;
+    uint row=r*gl_NumWorkGroups.z+TOKEN;
     float total=0;
-    for(uint k=lane;k<blocks;k+=32) total+=readf(p.sums+128*r+k);
+    for(uint k=lane;k<blocks;k+=32) total+=readf(p.sums+128*row+k);
     float inv=inversesqrt(subgroupAdd(total)/float(p.width)+uintBitsToFloat(p.eps));
-    uint i=32*block+lane,at=p.read+r*p.width+i;
-    float v=readf(at)*inv*readf((r==0 ? p.weight0 : p.weight1)+i);
+    uint i=32*block+lane,at=p.read+row*p.width+i;
+    float v=readf(at)*inv*weightf((r==0 ? p.weight0 : p.weight1)+i);
     put(at,v);
-    quantize(p.quant+(r*blocks+block)*10,v);
+    emit(p.quant,row*blocks+block,v);
 }

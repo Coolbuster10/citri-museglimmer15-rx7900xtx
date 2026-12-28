@@ -10,18 +10,50 @@ module Citri
       Weights = Base::Weights
       GGUF = Base::GGUF
 
+      # Working data of one token or one batch, which all groups of layers share: named
+      # buffers with a row for each token of the largest batch.
+      class Work
+        attr_reader :ctx, :arena
+
+        def initialize(rows)
+          @rows, @words, @buffers = rows, 64, {} # POSITION and COUNT come first
+        end
+
+        def [](name, words, rows: @rows)
+          @buffers[name] ||= begin
+            offset = @words
+            @words += (words * rows + 63) & ~63
+            raise RangeError, 'working data exceeds a storage buffer' if @words >= 2**30
+            [offset, words]
+          end
+          offset, size = @buffers.fetch(name)
+          raise ArgumentError, "#{name} needs #{words} words, not #{size}" if words > size
+          offset
+        end
+
+        def bytes = @words * 4
+
+        def open(lifetime)
+          @ctx = Compute.create(bytes, File.binread(Graph.kernel_path('spread')), nil, 0, 0, 0, 0, nil, true)
+          lifetime.defer { Compute.free(@ctx) }
+          @arena = Compute.mapped(@ctx)
+          self
+        end
+      end
+
       # Consecutive layers in one Vulkan buffer, which the file is read into and the shaders
-      # read from: there is no second copy of the weights. The three residual streams come from
-      # the previous group and go to the next one.
+      # read from: there is no second copy of the weights. Each has a schedule for one token
+      # and one for a batch of the prompt.
       class Graph
         MIXED = 16_896 # channels of a delta layer's query, three keys and three values
         HEADS = 24     # delta heads
         SPARSE = 2048  # positions that attention reads at most
-        PARTS = 16
+        PARTS = 16     # partial sums of an attention head
+        CHUNK = 32     # tokens of a batch whose attention runs at once
         RING = 4
         TILED = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0].freeze
         PLAIN = %w[IQ1_S IQ1_M].freeze
-        attr_reader :ctx, :arena, :layers, :state
+        attr_reader :ctx, :arena, :layers, :state, :token
 
         # Layers per group: a storage buffer holds less than 4 GiB.
         def self.split(model, layers, capacity, limit: 4_000_000_000)
@@ -39,45 +71,44 @@ module Citri
         end
 
         def self.stored_bytes(t) = Weights.row_size(t) * t.dims.drop(1).reduce(1, :*)
+        def self.kernel_path(name) = File.join(Base::ROOT, "build/nemo/#{name}.spv")
 
-        def initialize(model, layers, capacity, first: true, head: false)
-          @model, @layers, @capacity, @head = model, layers, capacity, head
+        def initialize(model, layers, capacity, work, batch: 0, embed: false, head: false)
+          @model, @layers, @capacity, @work = model, layers, capacity, work
           @words = 0
-          @weights, @kernels, @steps, @state, @constants = [], {}, [], [], {}
+          @kernels, @state, @constants, @stored, @kept = {}, [], {}, {}, {}
           @tables = File.binread(File.join(Base::ROOT, 'build/iq-tables.bin'))
           @table = reserve(@tables.bytesize / 4)
           @width = meta('embedding_length')
           @eps = bits(meta('attention.layer_norm_rms_epsilon'))
           @layer_eps = bits(meta('attention.layer_norm_epsilon'))
-          @position = reserve(1)
-          @streams = reserve(3 * @width)
-          @read = reserve(2 * @width)
-          @quant = reserve(2 * @width / 32 * 10)
-          @sums = reserve(256)
-          layers.each_with_index { |l, i| build_layer(l, layers[i + 1], i.zero?) }
-          build_head if head
+          @schedules = [1, batch].reject(&:zero?).map do |tokens|
+            @tokens, @steps = tokens, []
+            schedule(embed, head)
+            @steps
+          end
         end
 
-        attr_reader :position, :streams, :token
-
         def bytes = @words * 4
+        def streams = @work[:streams, 3 * @width]
+        def embedding = @work[:embedding, @width / 2]
 
-        def open(parent: nil, previous: nil, profile: false, lifetime:)
-          @ctx = Compute.create(bytes, File.binread(kernel_path('square')), parent, profile ? 1 : 0, 0, 0, 0, nil, true)
+        def open(lifetime, profile: false)
+          @ctx = Compute.create(bytes, File.binread(Graph.kernel_path('spread')), @work.ctx, profile ? 1 : 0, 0, 1, 0, nil, true)
           lifetime.defer { Compute.free(@ctx) }
+          Compute.check(Compute.bind_shared_buffer(@ctx, 1, @work.ctx))
           @arena = Compute.mapped(@ctx)
           @kernels.each_key do |name, *constants|
-            code = File.binread(kernel_path(name))
+            code = File.binread(Graph.kernel_path(name))
             Compute.check(Compute.add_wave32_variant(@ctx, code, code.bytesize, constants.size, constants.pack('L*')))
           end
           load_weights
-          Compute.link(@ctx, previous.ctx, @streams * 4, previous.streams * 4, 3 * @width * 4) if previous
-          @steps.each do |kernel, groups, params, joined|
-            x, y, z = groups
-            Compute.public_send(joined ? :record_grid : :record_grid_unjoined, @ctx, @kernels.fetch(kernel) + 1,
-                                (params + [0] * (16 - params.size)).pack('L16'), x, y || 1, z || 1)
+          record(@schedules[0])
+          if @schedules[1]
+            Compute.check(Compute.time_segments(@ctx))
+            Compute.check(Compute.begin_prompt(@ctx))
+            record(@schedules[1], segments: true)
           end
-          Compute.check(Compute.finish(@ctx))
           self
         end
 
@@ -85,20 +116,35 @@ module Citri
           @state.each { |offset, words| @arena[offset * 4, words * 4] = "\0" * (words * 4) }
         end
 
-        # GPU milliseconds of the last run by kernel, when opened with profile.
+        # GPU milliseconds of the last run by kernel, when opened with profile (of the batch
+        # with CITRI_PROFILE_PROMPT set, else of a single token).
         def times
-          buffer = "\0" * (8 * @steps.size)
-          count = Compute.last_times(@ctx, buffer, @steps.size)
+          steps = @schedules[ENV['CITRI_PROFILE_PROMPT'] ? 1 : 0]
+          buffer = "\0" * (8 * steps.size)
+          count = Compute.last_times(@ctx, buffer, steps.size)
           sums = Hash.new(0.0)
-          buffer.unpack('d*').first(count).each_with_index { |ms, i| sums[@steps[i][4]] += ms }
+          buffer.unpack('d*').first(count).each_with_index { |ms, i| sums[steps[i][4]] += ms }
           sums
         end
 
         private
 
+        def record(steps, segments: false)
+          joined = 0
+          steps.each_with_index do |(kernel, groups, params, last), i|
+            x, y, z = groups
+            Compute.public_send(last ? :record_grid : :record_grid_unjoined, @ctx, @kernels.fetch(kernel) + 1,
+                                (params + [0] * (16 - params.size)).pack('L16'), x, y || 1, z || 1)
+            # A job packs whole segments up to its time limit, and a barrier ends one.
+            joined += 1 if last
+            Compute.check(Compute.split(@ctx)) if segments && last && (joined % 6).zero? && i + 1 < steps.size
+          end
+          Compute.check(Compute.finish(@ctx))
+        end
+
         def meta(key) = @model.metadata.fetch("nemochonk.#{key}")
         def bits(x) = [x].pack('e').unpack1('L<')
-        def kernel_path(name) = File.join(Base::ROOT, "build/nemo/#{name}.spv")
+        def batch? = @tokens > 1
 
         def reserve(words)
           @words = (@words + 63) & ~63
@@ -108,14 +154,12 @@ module Citri
           offset
         end
 
-        # A buffer that every layer of the group reuses.
-        def scratch(name, words) = (@scratch ||= {})[name] ||= reserve(words)
-
-        def keep(words)
-          offset = reserve(words)
-          @state << [offset, words]
-          offset
+        # State of the current layer, zero at the start of a text.
+        def keep(name, words)
+          @kept[[@layer, name]] ||= reserve(words).tap { |offset| @state << [offset, words] }
         end
+
+        def cache(name, words) = @kept[[@layer, name]] ||= reserve(@capacity * words)
 
         # Dispatches of one stage do not read each other's results; its last one ends with a barrier.
         def stage(*dispatches)
@@ -129,20 +173,28 @@ module Citri
           [key, Array(groups), params, label]
         end
 
+        # One workgroup row per token. `input`: writes a dense projection's input, whose form
+        # depends on the kernel that reads it.
+        def each_token(kernel, groups, *params, input: false, tokens: @tokens, **options)
+          x, y = groups
+          run(kernel, [x, y || 1, tokens], *params, constants: input ? [batch? ? 1 : 0] : [], **options)
+        end
+
         def tensor(name) = @model.tensors.fetch(@layer ? "blk.#{@layer}.#{name}" : name)
         def tensor?(name) = @model.tensors.key?("blk.#{@layer}.#{name}")
+        def moe?(layer) = @model.tensors.key?("blk.#{layer}.ffn_gate_inp.weight")
 
         # How a tensor is stored: F32 matrices that hold BF16 values take half the space.
         def weight(name, half: false)
           t = tensor(name)
-          mode = if half && t.type == 'F32' then :half
-                 elsif TILED.include?(t.type) then :compact
-                 else :plain
-                 end
-          size = Graph.stored_bytes(t) / (mode == :half ? 2 : 1)
-          offset = reserve((size + 3) / 4)
-          @weights << [offset, t, mode]
-          offset
+          @stored[t.name] ||= begin
+            mode = if half && t.type == 'F32' then :half
+                   elsif TILED.include?(t.type) then :compact
+                   else :plain
+                   end
+            [reserve((Graph.stored_bytes(t) / (mode == :half ? 2 : 1) + 3) / 4), t, mode]
+          end
+          @stored[t.name].first
         end
 
         def format(t)
@@ -151,35 +203,68 @@ module Citri
           32 + GGUF::TYPES.index(t.type)
         end
 
-        def project(name, x, quant, out, add: 0, experts: nil, own: 0)
+        # x: floats, quant: the same as projection input. stride: words between tokens' outputs.
+        def project(name, x, quant, out, add: 0, stride: nil)
           t = tensor("#{name}.weight")
-          cols, rows, count = t.dims
+          cols, rows = t.dims
+          offset, label = weight("#{name}.weight", half: true), "project #{name}"
+          if batch?
+            if format(t) == 16
+              raise ArgumentError, "#{name} has no batch output stride" if stride
+              return run('columns', [rows / 4, @tokens / 16], x, out, cols, offset, rows, label: label)
+            end
+            return run('matrix', [rows / 128, @tokens / 128], quant, out, cols, offset, rows, add, stride || rows, @table,
+                       constants: [format(t)], label: label)
+          end
           lanes = cols < 1024 ? 8 : 32
-          offset = weight("#{name}.weight", half: true)
-          stride = count ? Graph.stored_bytes(t) / count / 4 : 0
           groups = (rows + 128 / lanes - 1) / (128 / lanes)
           grid = groups > 65_535 ? [groups / 4, 4] : [groups, 1]
-          run('project', [*grid, experts ? meta('expert_used_count') : 1], x, quant, out, cols, offset, rows, add, experts || 0, stride, own,
-              @table, constants: [format(t), lanes], label: "project #{name}")
+          run('project', grid, x, quant, out, cols, offset, rows, add, 0, 0, 0, @table, constants: [format(t), lanes], label: label)
+        end
+
+        # All of a token's experts. own: each has an input of its own.
+        def experts(name, quant, out, ids, own: false)
+          t = tensor("#{name}.weight")
+          cols, rows, count = t.dims
+          offset, stride, used = weight("#{name}.weight"), Graph.stored_bytes(t) / count / 4, meta('expert_used_count')
+          if batch?
+            kernel, per_group = own ? ['expert_down', 4] : ['expert_up', 32]
+            return run(kernel, [rows / per_group, 1, count], quant, out, cols, offset, rows, stride, used, *jobs, @table,
+                       constants: [0, format(t)], label: "project #{name}")
+          end
+          lanes = cols < 1024 ? 8 : 32
+          run('project', [rows / (128 / lanes), 1, used], 0, quant, out, cols, offset, rows, 0, ids, stride, own ? 1 : 0, @table,
+              constants: [format(t), lanes], label: "project #{name}")
+        end
+
+        def jobs = [@work[:starts, 1024, rows: 1], @work[:jobs, meta('expert_used_count')]]
+
+        # Words of a projection input's 32 elements.
+        def input_words = batch? ? 16 : 10
+
+        # The normed reads of the streams, as floats and as projection input: `row` 0 or 1.
+        def reading(row)
+          [@work[:read, 2 * @width] + row * @tokens * @width, @work[:quant, 2 * @width / 32 * 16] + row * @tokens * @width / 32 * input_words]
         end
 
         # Applies an update to the streams, then reads them for what comes next: `reads` are
-        # [read weights, norm] tensor names of layer `layer` (nil: the output head).
+        # [read weights, norm] tensor names of layer `layer` (nil: the output head, which only
+        # the last token of a batch needs).
         def advance(update, mix, write, layer, reads)
           here = @layer
-          values = []
-          values += update.zero? ? [[:zeros, 12]] : [[:tensor, tensor(mix), 9], [:tensor, tensor(write), 3]]
+          head = layer.nil?
+          values = update.zero? ? [[nil, nil, 12]] : [[tensor(mix), 9], [tensor(write), 3]]
           @layer = layer
-          norms = reads.map { |read, norm| values << [:tensor, tensor(read), 3]; weight(norm) }
+          norms = reads.map { |read, norm| values << [tensor(read), 3]; weight(norm) }
           @layer = here
-          hc = reserve(18)
-          @constants[hc] = values
-          stage(run('streams', @width / 32, @streams, @width, update, hc, reads.size, @read, @sums))
-          return if reads.empty?
-          stage(run('normalize', [@width / 32, reads.size], @read, @width, @sums, norms[0], norms[1] || 0, @eps, @quant))
+          constants = (@constants[values] ||= reserve(18))
+          tokens, @tokens = @tokens, head ? 1 : @tokens
+          floats, quant = reading(0)
+          sums = @work[:sums, 256]
+          stage(each_token('streams', @width / 32, streams, @width, update, constants, reads.size, floats, sums, head ? 1 : 0))
+          stage(each_token('normalize', [@width / 32, reads.size], floats, @width, sums, norms[0], norms[1] || 0, @eps, quant, input: true)) unless reads.empty?
+          @tokens = tokens
         end
-
-        def moe?(layer) = @model.tensors.key?("blk.#{layer}.ffn_gate_inp.weight")
 
         def layer_reads(layer)
           reads = [['hc_attn_read.weight', 'attn_norm.weight']]
@@ -187,10 +272,20 @@ module Citri
           reads
         end
 
-        def build_layer(layer, following, first)
+        def schedule(embed, head)
+          @layer = nil
+          stage(each_token('spread', @width / 64, embedding, streams, @width)) if embed
+          @layers.each_with_index do |layer, i|
+            following = @layers[i + 1]
+            after = following ? [following, layer_reads(following)] : head ? [nil, [['hc_head_read.weight', 'output_norm.weight']]] : [layer, []]
+            build_layer(layer, i.zero?, after)
+          end
+          build_head if head
+        end
+
+        def build_layer(layer, first, after)
           @layer = layer
           advance(0, nil, nil, layer, layer_reads(layer)) if first
-          after = following ? [following, layer_reads(following)] : @head ? [nil, [['hc_head_read.weight', 'output_norm.weight']]] : [layer, []]
           routed = moe?(layer) ? route : []
           update = tensor?('ssm_a.weight') ? delta(routed) : attention(routed)
           if tensor?('ffn_norm.weight')
@@ -205,98 +300,120 @@ module Citri
         # The routed experts work on the second read, side by side with the token mixer: one
         # list of dispatches for each of its stages.
         def route
-          used, latent, ff = meta('expert_used_count'), meta('moe_latent_size'), meta('expert_feed_forward_length')[@layer]
-          x, quant = @read + @width, @quant + @width / 32 * 10
-          logits, down = scratch(:logits, meta('expert_count')), scratch(:down, latent)
-          down_quant = scratch(:down_quant, latent / 32 * 10)
-          ids, weights = scratch(:ids, 16), scratch(:weights, 16)
-          up, up_quant, out = scratch(:up, used * ff), scratch(:up_quant, used * ff / 32 * 10), scratch(:out, used * latent)
-          @latent_quant = scratch(:latent_quant, latent / 32 * 10)
-          [[project('ffn_gate_inp', x, quant, logits), project('ffn_latent_down', x, quant, down)],
-           [run('route', 1, logits, weight('exp_probs_b.bias'), meta('expert_count'), used, bits(meta('expert_weights_scale')), ids, weights),
-            run('pack', latent / 32, down, down_quant)],
-           [project('ffn_up_exps', down, down_quant, up, experts: ids)],
-           [run('square', [ff / 32, used], up, up_quant, label: 'square experts')],
-           [project('ffn_down_exps', up, up_quant, out, experts: ids, own: 1)],
-           [run('latent', 1, out, latent, used, weights, weight('ffn_routed_norm.weight'), @eps, @latent_quant)]]
+          used, count, latent, ff = meta('expert_used_count'), meta('expert_count'), meta('moe_latent_size'), meta('expert_feed_forward_length')[@layer]
+          x, quant = reading(1)
+          logits, down, down_quant = @work[:logits, count], @work[:down, latent], @work[:down_quant, latent / 32 * 10]
+          ids, weights = @work[:ids, used], @work[:weights, used]
+          up_quant, out = @work[:up_quant, used * ff / 32 * 10], @work[:expert_out, used * latent]
+          scale = bits(meta('expert_weights_scale'))
+          stages = [[project('ffn_gate_inp', x, quant, logits), project('ffn_latent_down', x, quant, down)],
+                    [each_token('route', 1, logits, weight('exp_probs_b.bias'), count, used, scale, ids, weights),
+                     each_token('pack', latent / 32, down, down_quant, constants: [0])]]
+          if batch?
+            stages << [run('sort', 1, ids, count, used, *jobs)]
+            stages << [experts('ffn_up_exps', down_quant, up_quant, ids)]
+          else
+            up = @work[:up, used * ff, rows: 1]
+            stages << [experts('ffn_up_exps', down_quant, up, ids)]
+            stages << [run('square', [ff / 32, used], up, up_quant, constants: [0], label: 'square experts')]
+          end
+          stages << [experts('ffn_down_exps', up_quant, out, ids, own: true)]
+          stages << [each_token('latent', 1, out, latent, used, weights, weight('ffn_routed_norm.weight'), @eps, latent_quant, input: true)]
         end
+
+        def latent_quant = @work[:latent_quant, meta('moe_latent_size') / 32 * 16]
 
         def interleave(*lists)
           lists.map(&:size).max.times { |i| stage(*lists.flat_map { |l| l[i] || [] }) }
         end
 
         def feed_forward(moe)
-          update = scratch(:update, @width)
+          update = @work[:update, @width]
+          x, quant = reading(0)
           suffix = moe ? '_shexp' : ''
           ff = tensor("ffn_up#{suffix}.weight").dims.last
-          up, quant = scratch(:shared, 12_288), scratch(:shared_quant, 12_288 / 32 * 10)
-          routed = scratch(:routed, @width) if moe
-          stage(project("ffn_up#{suffix}", @read, @quant, up), (project('ffn_latent_up', 0, @latent_quant, routed) if moe))
-          stage(run('square', ff / 32, up, quant))
-          stage(project("ffn_down#{suffix}", up, quant, update, add: routed || 0))
+          up, up_quant = @work[:shared, 12_288], @work[:shared_quant, 12_288 / 32 * 16]
+          routed = @work[:routed, @width] if moe
+          stage(project("ffn_up#{suffix}", x, quant, up), (project('ffn_latent_up', 0, latent_quant, routed) if moe))
+          stage(each_token('square', ff / 32, up, up_quant, input: true))
+          stage(project("ffn_down#{suffix}", up, up_quant, update, add: routed || 0))
           update
         end
 
         def delta(routed)
-          raw, mixed = scratch(:raw, MIXED), scratch(:mixed, MIXED)
-          alpha, beta, gate = scratch(:alpha, 24), scratch(:beta, 72), scratch(:gate, 1536)
-          out, quant, update = scratch(:delta, 1536), scratch(:delta_quant, 480), scratch(:update, @width)
-          mixer = [[project('attn_q', @read, @quant, raw), project('attn_k', @read, @quant, raw + 3072), project('attn_v', @read, @quant, raw + 12_288),
-                    project('attn_gate', @read, @quant, gate), project('ssm_alpha', @read, @quant, alpha), project('ssm_beta', @read, @quant, beta)],
-                   [run('mix_qkv', MIXED / 128, raw, weight('ssm_conv1d.weight', half: true), keep(RING * MIXED), @position, MIXED, 4 * HEADS, mixed, RING)],
-                   [run('delta', 2 * HEADS, mixed, alpha, beta, weight('ssm_dt.bias'), weight('ssm_a.weight'), keep(HEADS * 64 * 128), out, HEADS)],
-                   [run('delta_out', HEADS, out, gate, weight('ssm_norm.weight'), @eps, quant)],
-                   [project('attn_output', out, quant, update)]]
+          x, quant = reading(0)
+          raw, mixed = @work[:raw, MIXED], @work[:mixed, MIXED]
+          alpha, beta, gate = @work[:alpha, HEADS], @work[:beta, 3 * HEADS], @work[:gate, 1536]
+          out, out_quant, update = @work[:delta, 1536], @work[:delta_quant, 1536 / 32 * 16], @work[:update, @width]
+          history = keep(:history, RING * MIXED)
+          stride = batch? ? MIXED : nil
+          mixer = [[project('attn_q', x, quant, raw, stride: stride), project('attn_k', x, quant, raw + 3072, stride: stride),
+                    project('attn_v', x, quant, raw + 12_288, stride: stride), project('attn_gate', x, quant, gate),
+                    project('ssm_alpha', x, quant, alpha), project('ssm_beta', x, quant, beta)],
+                   [each_token('mix_qkv', MIXED / 128, raw, weight('ssm_conv1d.weight', half: true), history, MIXED, 4 * HEADS, mixed, RING)],
+                   [run('delta', 2 * HEADS, mixed, alpha, beta, weight('ssm_dt.bias'), weight('ssm_a.weight'), keep(:delta, HEADS * 64 * 128), out, HEADS, MIXED),
+                    (run('remember', MIXED / 128, raw, history, MIXED, RING) if batch?)].compact,
+                   [each_token('delta_out', HEADS, out, gate, weight('ssm_norm.weight'), @eps, out_quant, input: true)],
+                   [project('attn_output', out, out_quant, update)]]
           interleave(mixer, routed)
           update
         end
 
         def attention(routed)
-          q, k, v = scratch(:query, 4096), scratch(:key, 256), scratch(:value, 256)
-          keys, values, index_keys = reserve(@capacity * 128), reserve(@capacity * 128), reserve(@capacity * 64)
-          index, scores, partial = scratch(:index, 128), scratch(:scores, 16 * SPARSE), scratch(:partial, PARTS * 4096)
-          out, quant, update = scratch(:attention, 4096), scratch(:attention_quant, 1280), scratch(:update, @width)
-          chosen = scratch(:chosen, SPARSE)
-          mixer = [[project('attn_q', @read, @quant, q), project('attn_k', @read, @quant, k), project('attn_v', @read, @quant, v),
-                    project('indexer.attn_k', @read, @quant, index)],
-                   [run('cache', 1, k, v, keys, values, @position, index, index_keys, weight('indexer.k_norm.weight'), weight('indexer.k_norm.bias'), @layer_eps)],
-                   *choose(index_keys, chosen),
-                   [run('scores', 16, q, keys, @position, chosen, scores, SPARSE)],
-                   [run('softmax', 16, scores, @position, SPARSE)],
-                   [run('values', [4, PARTS], scores, values, @position, chosen, partial, SPARSE)],
-                   [run('gather', 128, partial, PARTS, out, quant)],
-                   [project('attn_output', out, quant, update)]]
+          x, quant = reading(0)
+          q, k, v = @work[:query, 4096], @work[:key, 256], @work[:value, 256]
+          keys, values, index_keys = cache(:keys, 128), cache(:values, 128), cache(:index, 64)
+          index, out_quant, update = @work[:index, 128], @work[:attention_quant, 128 * 16], @work[:update, @width]
+          rows = [@tokens, CHUNK].min
+          scores, partial = @work[:scores, 16 * SPARSE, rows: CHUNK], @work[:partial, PARTS * 4096, rows: CHUNK]
+          chosen = @work[:chosen, SPARSE, rows: CHUNK]
+          sparse = @capacity > SPARSE
+          if sparse
+            normed, queries, shares = @work[:index_normed, @width], @work[:index_query, 512], @work[:index_shares, 4]
+            ranks = @work[:ranks, @capacity, rows: CHUNK]
+          end
+          mixer = [[project('attn_q', x, quant, q), project('attn_k', x, quant, k), project('attn_v', x, quant, v), project('indexer.attn_k', x, quant, index),
+                    (each_token('index_query', @width / 32, x, @width, weight('indexer.q_norm.weight'), weight('indexer.q_norm.bias'), @layer_eps, normed) if sparse),
+                    (project('indexer.proj', x, quant, shares) if sparse)].compact,
+                   [each_token('cache', 1, k, v, keys, values, index, index_keys, weight('indexer.k_norm.weight'), weight('indexer.k_norm.bias'), @layer_eps),
+                    (project('indexer.attn_q_b', normed, 0, queries) if sparse)].compact]
+          (0...@tokens).step(CHUNK) do |from|
+            if sparse
+              mixer << [each_token('rank', (@capacity + 4095) / 4096 * 16, queries, shares, index_keys, ranks, SPARSE, from, @capacity, tokens: rows)]
+              mixer << [each_token('choose', 1, ranks, chosen, SPARSE, from, @capacity, tokens: rows)]
+            end
+            mixer << [each_token('scores', 16, q, keys, chosen, scores, SPARSE, from, tokens: rows)]
+            mixer << [each_token('softmax', 16, scores, SPARSE, from, tokens: rows)]
+            mixer << [each_token('values', [4, PARTS], scores, values, chosen, partial, SPARSE, from, tokens: rows)]
+            mixer << [each_token('gather', 128, partial, PARTS, out_quant, from, tokens: rows, input: true)]
+          end
+          mixer << [project('attn_output', 0, out_quant, update)]
           interleave(mixer, routed)
           update
         end
 
-        # The positions that sparse attention reads (when there are more than SPARSE).
-        def choose(_index_keys, _chosen)
-          raise ArgumentError, 'sparse attention is not implemented' if @capacity > SPARSE
-          []
-        end
-
+        # Reads one row, also after a batch.
         def build_head
-          @layer = nil
+          @layer, @tokens = nil, 1
           count = tensor('output.weight').dims.last
-          logits, blocks = scratch(:logits_out, count), count / 256
-          stage(project('output', @read, @quant, logits))
-          values, places = scratch(:best_values, blocks), scratch(:best_places, blocks)
+          blocks = count / 256
+          logits = @work[:logits_out, count, rows: 1]
+          stage(project('output', *reading(0), logits))
+          values, places = @work[:best_values, blocks, rows: 1], @work[:best_places, blocks, rows: 1]
           stage(run('largest', blocks, logits, count, 256, 0, values, places))
-          @token = reserve(1)
-          stage(run('largest', 1, values, blocks, blocks, places, scratch(:best, 1), @token))
-          @logits = logits
+          @token = @work[:token, 1, rows: 1]
+          stage(run('largest', 1, values, blocks, blocks, places, @work[:best, 1, rows: 1], @token))
         end
 
         def load_weights
           @arena[@table * 4, @tables.bytesize] = @tables
           reset
           File.open(@model.path, 'rb') do |io|
-            @constants.each do |offset, values|
-              data = values.map { |kind, t, n| kind == :zeros ? "\0" * (t * 4) : read(io, t, 0, n * 4) }.join
+            @constants.each do |values, offset|
+              data = values.map { |t, n, zeros| t ? read(io, t, 0, n * 4) : "\0" * (zeros * 4) }.join
               @arena[offset * 4, data.bytesize] = data
             end
-            @weights.sort_by { |_, t,| t.offset }.each { |offset, t, mode| load_tensor(io, t, mode, @arena + offset * 4) }
+            @stored.each_value.sort_by { |_, t,| t.offset }.each { |offset, t, mode| load_tensor(io, t, mode, @arena + offset * 4) }
           end
         end
 

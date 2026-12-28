@@ -1,9 +1,13 @@
 #version 460
 #include "common.glsl"
+// Attention steps take `from`: the batch's token of row 0, as their working rows hold only
+// part of a batch. chosen holds a token's visible positions when it has more than `limit`.
 layout(local_size_x=32) in;
-layout(push_constant) uniform Params { uint x,position,limit; } p;
+layout(push_constant) uniform Params { uint x,limit,from; } p;
 void main() {
-    uint at=p.x+gl_WorkGroupID.x*p.limit,n=min(w[p.position]+1,p.limit),lane=gl_LocalInvocationID.x;
+    uint token=p.from+TOKEN;
+    if(token>=COUNT) return;
+    uint at=p.x+(16*TOKEN+gl_WorkGroupID.x)*p.limit,n=min(POSITION+token+1,p.limit),lane=gl_LocalInvocationID.x;
     float top=uintBitsToFloat(0xff800000u),sum=0;
     for(uint i=lane;i<n;i+=32) top=max(top,readf(at+i));
     top=subgroupMax(top);

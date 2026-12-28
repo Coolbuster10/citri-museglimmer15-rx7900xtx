@@ -8,11 +8,12 @@ free = -> { File.read('/proc/meminfo')[/MemAvailable:\s+(\d+)/, 1].to_i / 1024 }
 prompt = File.binread("#{ARGV[1]}/tokens.bin").unpack('l<*')
 want = File.binread("#{ARGV[1]}/greedy.bin").unpack('l<*')
 t0 = now.()
-model = Model.new(ARGV[0], 2048, profile: ARGV[2] == 'profile')
+profile = ARGV[2]
+model = Model.new(ARGV[0], (ENV["CTX"] || 2048).to_i, profile: !!profile)
 puts format('%s: %d groups, %.0f MiB, loaded in %.1f s, %d MiB free', model.name, model.graphs.size, model.bytes / 1048576.0, now.() - t0, free.())
-token = prompt.map { |t| model.step(t) }.last
+token = model.read(prompt)
 got, times = [], []
-want.size.times { got << token; t = now.(); token = model.step(token); times << now.() - t }
+want.size.times { got << token; t = now.(); token = model.read([token]); times << now.() - t }
 same = got.zip(want).take_while { |a, b| a == b }.size
 puts "same tokens: #{same} of #{want.size}"
 puts format('writing: %.2f tok/s, median %.1f ms, slowest %.1f ms', times.size / times.sum, times.sort[times.size / 2] * 1e3, times.max * 1e3)

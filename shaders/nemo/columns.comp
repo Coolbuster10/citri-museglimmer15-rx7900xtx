@@ -1,0 +1,25 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// A batch's projection of a small BF16 matrix: 16 tokens per read of the weights.
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=1,std430) buffer Work { uint a[]; };
+layout(push_constant) uniform Params { uint x,outvec,cols,weight,rows; } p;
+void main() {
+    uint lane=gl_SubgroupInvocationID,row=4*gl_WorkGroupID.x+gl_SubgroupID,token=16*gl_WorkGroupID.y;
+    float sum[16];
+    [[unroll]] for(uint t=0;t<16;t++) sum[t]=0;
+    for(uint i=2*lane;i<p.cols;i+=64) {
+        uint pair=w[p.weight+(row*p.cols+i)/2];
+        vec2 weight=uintBitsToFloat(uvec2(pair<<16,pair&0xffff0000u));
+        [[unroll]] for(uint t=0;t<16;t++) {
+            uint at=p.x+(token+t)*p.cols+i;
+            sum[t]+=dot(weight,uintBitsToFloat(uvec2(a[at],a[at+1])));
+        }
+    }
+    [[unroll]] for(uint t=0;t<16;t++) {
+        float v=subgroupAdd(sum[t]);
+        if(lane==0) a[p.outvec+(token+t)*p.rows+row]=floatBitsToUint(v);
+    }
+}

@@ -3,24 +3,26 @@
 // Residual streams, 32 of the embedding's elements per workgroup. With an update:
 // s = mix*s + write*update. Then up to two weighted reads of the streams, whose sums
 // of squares `normalize` needs. hc holds mix (3x3), write (3), and each read (3).
+// last: only the batch's last token, whose reads go to row 0.
 layout(local_size_x=32) in;
-layout(push_constant) uniform Params { uint streams,width,update,hc,reads,read,sums; } p;
+layout(push_constant) uniform Params { uint streams,width,update,hc,reads,read,sums,last; } p;
 void main() {
-    uint block=gl_WorkGroupID.x,i=32*block+gl_LocalInvocationID.x;
-    vec3 s=vec3(readf(p.streams+i),readf(p.streams+p.width+i),readf(p.streams+2*p.width+i));
+    uint token=p.last!=0 ? COUNT-1 : TOKEN;
+    uint block=gl_WorkGroupID.x,i=32*block+gl_LocalInvocationID.x,at=p.streams+3*p.width*token+i;
+    vec3 s=vec3(readf(at),readf(at+p.width),readf(at+2*p.width));
     if(p.update!=0) {
-        float u=readf(p.update+i);
+        float u=readf(p.update+token*p.width+i);
         vec3 t;
         [[unroll]] for(uint k=0;k<3;k++)
-            t[k]=dot(s,vec3(readf(p.hc+3*k),readf(p.hc+3*k+1),readf(p.hc+3*k+2)))+readf(p.hc+9+k)*u;
+            t[k]=dot(s,vec3(weightf(p.hc+3*k),weightf(p.hc+3*k+1),weightf(p.hc+3*k+2)))+weightf(p.hc+9+k)*u;
         s=t;
-        [[unroll]] for(uint k=0;k<3;k++) put(p.streams+k*p.width+i,s[k]);
+        [[unroll]] for(uint k=0;k<3;k++) put(at+k*p.width,s[k]);
     }
     for(uint r=0;r<p.reads;r++) {
-        uint c=p.hc+12+3*r;
-        float v=dot(s,vec3(readf(c),readf(c+1),readf(c+2)));
-        put(p.read+r*p.width+i,v);
+        uint c=p.hc+12+3*r,row=r*gl_NumWorkGroups.z+TOKEN;
+        float v=dot(s,vec3(weightf(c),weightf(c+1),weightf(c+2)));
+        put(p.read+row*p.width+i,v);
         float ss=subgroupAdd(v*v);
-        if(subgroupElect()) put(p.sums+128*r+block,ss);
+        if(subgroupElect()) put(p.sums+128*row+block,ss);
     }
 }

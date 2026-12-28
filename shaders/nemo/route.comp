@@ -1,14 +1,14 @@
 #version 460
 #include "common.glsl"
-// The ten experts with the largest sigmoid(logit)+bias, and their normalized weights.
+// The experts with the largest sigmoid(logit)+bias, and their normalized weights.
 layout(local_size_x=32) in;
 layout(push_constant) uniform Params { uint logits,bias,experts,used,scale,ids,weights; } p;
 void main() {
-    uint lane=gl_LocalInvocationID.x;
+    uint lane=gl_LocalInvocationID.x,logits=p.logits+TOKEN*p.experts,row=TOKEN*p.used+lane;
     float score[16];
     [[unroll]] for(uint k=0;k<16;k++) {
         uint e=32*k+lane;
-        score[k]=1.0/(1.0+exp(-readf(p.logits+e)))+readf(p.bias+e);
+        score[k]=1.0/(1.0+exp(-readf(logits+e)))+weightf(p.bias+e);
     }
     float weight[16],sum=0; uint chosen[16];
     for(uint n=0;n<p.used;n++) {
@@ -17,7 +17,7 @@ void main() {
         float best=subgroupMax(score[at]);
         uint id=subgroupMin(score[at]==best ? 32*at+lane : 0xffffffffu);
         if(id==32*at+lane) score[at]=uintBitsToFloat(0xff800000u);
-        chosen[n]=id; weight[n]=1.0/(1.0+exp(-readf(p.logits+id))); sum+=weight[n];
+        chosen[n]=id; weight[n]=1.0/(1.0+exp(-readf(logits+id))); sum+=weight[n];
     }
-    if(lane<p.used) { w[p.ids+lane]=chosen[lane]; put(p.weights+lane,weight[lane]/max(sum,6.103515625e-5)*uintBitsToFloat(p.scale)); }
+    if(lane<p.used) { a[p.ids+row]=chosen[lane]; put(p.weights+row,weight[lane]/max(sum,6.103515625e-5)*uintBitsToFloat(p.scale)); }
 }

@@ -1,25 +1,29 @@
 #version 460
 #include "common.glsl"
-// Attention logits of the sixteen heads, which share one key per position. chosen holds the
-// visible positions when they are a selection (more than `limit` tokens so far).
+// Attention steps take `from`: the batch's token of row 0, as their working rows hold only
+// part of a batch. chosen holds a token's visible positions when it has more than `limit`.
+// Logits of the sixteen heads, which share one key per position.
 layout(local_size_x=128) in;
-layout(push_constant) uniform Params { uint q,kcache,position,chosen,outvec,limit; } p;
+layout(push_constant) uniform Params { uint q,kcache,chosen,outvec,limit,from; } p;
 void main() {
+    uint token=p.from+TOKEN;
+    if(token>=COUNT) return;
     uint lane=gl_SubgroupInvocationID,sub=gl_WorkGroupID.x*4+gl_SubgroupID,subs=gl_NumWorkGroups.x*4;
-    uint t=w[p.position]+1,n=min(t,p.limit);
+    uint t=POSITION+token+1,n=min(t,p.limit),q0=p.q+4096*token,row=p.outvec+16*p.limit*TOKEN;
     if(sub>=n) return;
     vec4 q[16][2];
-    [[unroll]] for(uint h=0;h<16;h++) [[unroll]] for(uint j=0;j<2;j++)
-        q[h][j]=vec4(readf(p.q+256*h+64*(2*j)+2*lane),readf(p.q+256*h+64*(2*j)+2*lane+1),
-                     readf(p.q+256*h+64*(2*j+1)+2*lane),readf(p.q+256*h+64*(2*j+1)+2*lane+1));
+    [[unroll]] for(uint h=0;h<16;h++) [[unroll]] for(uint j=0;j<2;j++) {
+        uint at=q0+256*h+128*j+2*lane;
+        q[h][j]=vec4(readf(at),readf(at+1),readf(at+64),readf(at+65));
+    }
     for(uint i=sub;i<n;i+=subs) {
-        uint at=p.kcache+128*(t>p.limit ? w[p.chosen+i] : i)+lane;
-        vec4 a=vec4(unpackHalf2x16(w[at]),unpackHalf2x16(w[at+32])),b=vec4(unpackHalf2x16(w[at+64]),unpackHalf2x16(w[at+96]));
+        uint at=p.kcache+128*(t>p.limit ? a[p.chosen+p.limit*TOKEN+i] : i)+lane;
+        vec4 x=vec4(unpackHalf2x16(w[at]),unpackHalf2x16(w[at+32])),y=vec4(unpackHalf2x16(w[at+64]),unpackHalf2x16(w[at+96]));
         [[unroll]] for(uint g=0;g<4;g++) {
             vec4 s;
-            [[unroll]] for(uint h=0;h<4;h++) s[h]=dot(q[4*g+h][0],a)+dot(q[4*g+h][1],b);
+            [[unroll]] for(uint h=0;h<4;h++) s[h]=dot(q[4*g+h][0],x)+dot(q[4*g+h][1],y);
             s=subgroupAdd(s)*0.0625;
-            if(lane==0) [[unroll]] for(uint h=0;h<4;h++) put(p.outvec+(4*g+h)*p.limit+i,s[h]);
+            if(lane==0) [[unroll]] for(uint h=0;h<4;h++) put(row+(4*g+h)*p.limit+i,s[h]);
         }
     }
 }

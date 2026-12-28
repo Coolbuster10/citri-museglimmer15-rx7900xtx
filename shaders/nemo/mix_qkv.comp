@@ -1,24 +1,22 @@
 #version 460
 #include "common.glsl"
-// Causal convolution over the last four tokens, SiLU, and for queries and keys an L2
-// norm over each head's 128 elements. A workgroup is 128 channels, four per lane.
-// `history` is a ring of RING tokens.
+// Causal convolution over four tokens, SiLU, and for queries and keys an L2 norm over each
+// head's 128 elements. A workgroup is 128 channels, four per lane. `history` is a ring of
+// the last RING tokens; a batch leaves writing it to `remember`.
 layout(local_size_x=32) in;
-layout(push_constant) uniform Params { uint x,filters,history,position,channels,normed,outvec,ring; } p;
+layout(push_constant) uniform Params { uint x,filters,history,channels,normed,outvec,ring; } p;
 void main() {
-    uint lane=gl_LocalInvocationID.x,group=gl_WorkGroupID.x,t=w[p.position];
-    if(group*128>=p.channels) return;
+    uint lane=gl_LocalInvocationID.x,group=gl_WorkGroupID.x,t=POSITION+TOKEN;
     float v[4],ss=0;
     [[unroll]] for(uint k=0;k<4;k++) {
-        uint c=128*group+32*k+lane;
-        float now=readf(p.x+c);
-        float sum=now*bf16(p.filters,4*c+3);
+        uint c=128*group+32*k+lane,at=p.x+TOKEN*p.channels+c;
+        float now=readf(at),sum=now*bf16(p.filters,4*c+3);
         [[unroll]] for(uint j=1;j<4;j++)
-            sum+=readf(p.history+((t+p.ring-j)%p.ring)*p.channels+c)*bf16(p.filters,4*c+3-j);
-        put(p.history+(t%p.ring)*p.channels+c,now);
+            sum+=(j<=TOKEN ? readf(at-j*p.channels) : weightf(p.history+((t+p.ring-j)%p.ring)*p.channels+c))*bf16(p.filters,4*c+3-j);
+        if(gl_NumWorkGroups.z==1) w[p.history+(t%p.ring)*p.channels+c]=floatBitsToUint(now);
         v[k]=sum/(1.0+exp(-sum));
         ss+=v[k]*v[k];
     }
     float scale=group<p.normed ? inversesqrt(subgroupAdd(ss)+1e-6) : 1.0;
-    [[unroll]] for(uint k=0;k<4;k++) put(p.outvec+128*group+32*k+lane,v[k]*scale);
+    [[unroll]] for(uint k=0;k<4;k++) put(p.outvec+TOKEN*p.channels+128*group+32*k+lane,v[k]*scale);
 }

@@ -1,3 +1,6 @@
+#ifndef ACTIVATIONS
+#define ACTIVATIONS w
+#endif
 const uint IQ1_Q3=9, Q2=10, Q5=11;
 const uint F16_PLANES=15, BF16_RAW=16;
 const uint F16=1, IQ2=2, IQ3_XXS=3, IQ3_S=4, I8=5, Q4=6;
@@ -28,8 +31,8 @@ float grid_values(uint format,uint header,uint signs,uint lo,uint hi,uint q,floa
     int s0=0,s1=0;
     for(uint j=0;j<4;j++) {
         uvec2 pair=grid_octet(format,header,signs,lo,hi,j);
-        int v=dotPacked4x8EXT(int(pair.x),int(w[q+1+2*j]))+
-              dotPacked4x8EXT(int(pair.y),int(w[q+2+2*j]));
+        int v=dotPacked4x8EXT(int(pair.x),int(ACTIVATIONS[q+1+2*j]))+
+              dotPacked4x8EXT(int(pair.y),int(ACTIVATIONS[q+2+2*j]));
         if(j<2) s0+=v; else s1+=v;
     }
     float d=unpackHalf2x16(header).x*scale;
@@ -57,7 +60,7 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
         for(uint j=0;j<16;j++) {
             uint word=w[start+j];
             sum+=dot(uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)),
-                     uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+                     uintBitsToFloat(uvec2(ACTIVATIONS[xbase+col+2*j],ACTIVATIONS[xbase+col+2*j+1])));
         }
         return sum;
     }
@@ -67,7 +70,7 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
         uint stride=format==F16 ? 1 : 32;
         float sum=0;
         for(uint j=0;j<16;j++)
-            sum+=dot(unpackHalf2x16(w[base+j*stride]),uintBitsToFloat(uvec2(w[xbase+col+2*j],w[xbase+col+2*j+1])));
+            sum+=dot(unpackHalf2x16(w[base+j*stride]),uintBitsToFloat(uvec2(ACTIVATIONS[xbase+col+2*j],ACTIVATIONS[xbase+col+2*j+1])));
         return sum;
     }
     if(format==Q2) {
@@ -77,7 +80,7 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
             uint codes=w[base+32*(2+h)];
             int sum=0, xsum=0;
             for(uint j=0;j<4;j++) {
-                int x=int(w[q+1+4*h+j]);
+                int x=int(ACTIVATIONS[q+1+4*h+j]);
                 sum+=dotPacked4x8EXT(int((codes>>(2*j))&0x03030303u),x);
                 xsum+=dotPacked4x8EXT(0x01010101,x);
             }
@@ -100,11 +103,11 @@ float block_dot(uint weight,uint format,uint row,uint col,uint lane,uint tile,ui
             lo=packed&0x0f0f0f0fu; hi=(packed>>4)&0x0f0f0f0fu;
 
         }
-        int v=dotPacked4x8EXT(int(lo),int(w[q+1+2*j]))+dotPacked4x8EXT(int(hi),int(w[q+2+2*j]));
+        int v=dotPacked4x8EXT(int(lo),int(ACTIVATIONS[q+1+2*j]))+dotPacked4x8EXT(int(hi),int(ACTIVATIONS[q+2+2*j]));
         if(j<2) s0+=v; else s1+=v;
     }
 
     if(format==IQ1_Q3) return scale*dot(unpackHalf2x16(header),vec2(s0,s1));
-    if(format==Q4 || format==Q5) return scale*dot(unpackHalf2x16(header),vec2(s0+s1,int(w[q+9])));
+    if(format==Q4 || format==Q5) return scale*dot(unpackHalf2x16(header),vec2(s0+s1,int(ACTIVATIONS[q+9])));
     return scale*uintBitsToFloat(header)*float(s0+s1);
 }
