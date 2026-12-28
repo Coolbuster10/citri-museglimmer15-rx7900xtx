@@ -9,6 +9,7 @@ gems, core = %w[../gems ../core/lib].map { |path| File.expand_path(path, root) }
 Gem.paths = {'GEM_PATH' => [gems, *Gem.path].join(':')} if File.directory?(gems)
 $LOAD_PATH.unshift(File.join(root, 'lib'), core)
 
+Warning[:experimental] = false # IO::Buffer
 host, port, keys, options = '127.0.0.1', 8080, nil, {}
 parser = OptionParser.new do |o|
   o.banner = 'Usage: nemochonk --model FILE [--listen HOST:PORT] [options]'

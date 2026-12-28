@@ -68,6 +68,8 @@ module Citri
         CACHED = 8 * 4 * CACHE_WORDS.values.sum # bytes of the attention caches for a token
         TILED = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0].freeze
         PLAIN = %w[IQ1_S IQ1_M].freeze
+        PAGE = 4096
+        LOADED_AT_ONCE = 8 * 1024**2 # bytes of the file
         CANDIDATES = 1024 # tokens that the CPU samples from
         CHECK = 8 # the last token and the drafted ones that are read with it
         attr_reader :ctx, :arena, :layers, :state
@@ -474,32 +476,48 @@ module Citri
           @arena[@table * 4, @tables.bytesize] = @tables
           reset
           @tallies&.each_value { |offset| @arena[offset * 4, meta('expert_count') * 4] = "\0" * (meta('expert_count') * 4) }
-          File.open(@model.path, 'rb') do |io|
+          size = LOADED_AT_ONCE + @stored.each_value.map { |_, t,| 4 * Weights.row_size(t) }.max + 2 * PAGE
+          @buffers = Array.new(2) { IO::Buffer.new((size + PAGE - 1) / PAGE * PAGE, IO::Buffer::MAPPED) }
+          open_model do |io|
             @constants.each do |values, offset|
-              data = values.map { |t, n, zeros| t ? read(io, t, 0, n * 4) : "\0" * (zeros * 4) }.join
+              data = values.map { |t, n, zeros| t ? read(io, t, 0, n * 4).get_string : "\0" * (zeros * 4) }.join
               @arena[offset * 4, data.bytesize] = data
             end
             @stored.each_value.sort_by { |_, t,| t.offset }.each { |offset, t, mode| load_tensor(io, t, mode, @arena + offset * 4) }
           end
+        ensure
+          @buffers&.each(&:free)
+          @buffers = nil
         end
 
-        def read(io, t, from, size, buffer = +'')
-          io.pread(size, t.offset + from, buffer).tap { |data| raise EOFError unless data.bytesize == size }
+        # Past the page cache where the file system allows it, which is faster. It also saves memory
+        # that is short now: Linux does not count pages as available that were freed a moment ago.
+        def open_model(&)
+          File.open(@model.path, File::RDONLY | File::DIRECT, &)
+        rescue Errno::EINVAL
+          File.open(@model.path, 'rb', &)
         end
 
-        # Packs in ordinary memory: the arena is write-combined, fast only in sequence. The file's
-        # pages leave the page cache at once, since the model fills most of memory.
+        # A part of a tensor, valid until the next one is read. Direct reads begin and end at pages.
+        def read(io, t, from, size)
+          skip = (t.offset + from) % PAGE
+          buffer = @buffers.first
+          buffer.slice(0, (skip + size + PAGE - 1) / PAGE * PAGE).pread(io, t.offset + from - skip, skip + size)
+          io.advise(:dontneed, t.offset + from, size)
+          buffer.slice(skip, size)
+        end
+
+        # Packs in ordinary memory: the arena is write-combined, fast only in sequence.
         def load_tensor(io, t, mode, dest)
           row = Weights.row_size(t)
           rows = t.dims.drop(1).reduce(1, :*)
-          chunk = [8 * 1024**2 / row / 4 * 4, 4].max
-          packed, buffer = "\0" * ([chunk, rows].min * row), +''
+          chunk = [LOADED_AT_ONCE / row / 4 * 4, 4].max
+          packed = @buffers.last
           at = 0
           (0...rows).step(chunk) do |start|
             count = [chunk, rows - start].min
             size = count * row
-            data = read(io, t, start * row, size, buffer)
-            io.advise(:dontneed, t.offset + start * row, size)
+            data = read(io, t, start * row, size)
             case mode
             when :half
               raise "#{t.name} is not BF16" unless Weights.exact_bf16(data, packed, size / 4)
@@ -508,7 +526,7 @@ module Citri
               raise "invalid tiles in #{t.name}" unless Weights.compact_tiles(GGUF::TYPES.index(t.type), data, packed, t.dims.first, count).zero?
               data = packed
             end
-            dest[at, size] = data.bytesize == size ? data : data.byteslice(0, size)
+            dest[at, size] = data
             at += size
           end
         end

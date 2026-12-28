@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include <ruby/io/buffer.h>
 #include "weights.h"
 #include <ruby/thread.h>
 #include <string.h>
@@ -64,6 +65,13 @@ const void *citri_buffer_input(VALUE value, size_t size) {
         check_range(RSTRING_LEN(value), 0, size);
         return RSTRING_PTR(value);
     }
+    if (RTEST(rb_obj_is_kind_of(value, rb_cIOBuffer))) {
+        const void *base;
+        size_t length;
+        rb_io_buffer_get_bytes_for_reading(value, &base, &length);
+        check_range(length, 0, size);
+        return base;
+    }
     return address(value, 0, size, 0);
 }
 
@@ -72,6 +80,13 @@ void *citri_buffer_output(VALUE value, size_t size) {
         check_range(RSTRING_LEN(value), 0, size);
         rb_str_modify(value);
         return RSTRING_PTR(value);
+    }
+    if (RTEST(rb_obj_is_kind_of(value, rb_cIOBuffer))) {
+        void *base;
+        size_t length;
+        rb_io_buffer_get_bytes_for_writing(value, &base, &length);
+        check_range(length, 0, size);
+        return base;
     }
     return address(value, 0, size, 1);
 }
