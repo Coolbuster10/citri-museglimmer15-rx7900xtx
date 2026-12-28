@@ -504,6 +504,12 @@ fail:
 
 uint32_t citri_mapped_bytes(Compute *c) { return c->mapped_bytes; }
 void *citri_mapped(Compute *c) { return c->mapped; }
+int citri_remap(Compute *c) {
+    if (!c->mapped) return VK_ERROR_INITIALIZATION_FAILED;
+    vkUnmapMemory(c->device, c->memory);
+    c->mapped = NULL;
+    return vkMapMemory(c->device, c->memory, 0, c->mapped_bytes, 0, &c->mapped);
+}
 const char *citri_device_name(Compute *c) { return c->name; }
 int citri_integrated(Compute *c) { return c->integrated; }
 

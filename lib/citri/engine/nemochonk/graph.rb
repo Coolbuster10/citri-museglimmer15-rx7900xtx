@@ -130,6 +130,8 @@ module Citri
             Compute.check(Compute.add_wave32_variant(@ctx, code, code.bytesize, constants.size, constants.pack('L*')))
           end
           load_weights
+          Compute.check(Compute.remap(@ctx)) # the weights are not touched by the CPU again
+          @arena = Compute.mapped(@ctx)
           record(@schedules[0])
           Compute.check(Compute.time_segments(@ctx)) if @schedules[1]
           @schedules.drop(1).each_with_index do |steps, i|

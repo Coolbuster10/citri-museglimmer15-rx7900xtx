@@ -95,6 +95,13 @@ static VALUE mapped(VALUE self, VALUE ctx) {
     return result;
 }
 
+/* Earlier results of `mapped` become invalid. */
+static VALUE remap(VALUE self, VALUE ctx) {
+    Compute *c = gpu(ctx);
+    invalidate_mapping(ctx);
+    return INT2NUM(citri_remap(c));
+}
+
 static VALUE compact(VALUE self, VALUE ctx, VALUE ranges, VALUE count) {
     uint32_t n = NUM2UINT(count);
     const uint64_t *spans = citri_buffer_input(ranges, 2 * sizeof(uint64_t) * n);
@@ -482,6 +489,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "create", create, -1);
     rb_define_singleton_method(mod, "free", close_context, 1);
     rb_define_singleton_method(mod, "mapped", mapped, 1);
+    rb_define_singleton_method(mod, "remap", remap, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
     rb_define_singleton_method(mod, "run_chain", run_chain, -1);

@@ -25,6 +25,8 @@ int citri_add_kernel(Compute *c, const uint32_t *code, size_t length);
 int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int direct);
 uint32_t citri_mapped_bytes(Compute *c);
 void *citri_mapped(Compute *c);
+/* Maps the arena anew. The old mapping's page tables, 2 MiB for each GiB written, are freed. */
+int citri_remap(Compute *c);
 const char *citri_device_name(Compute *c);
 int citri_integrated(Compute *c);
 void citri_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
