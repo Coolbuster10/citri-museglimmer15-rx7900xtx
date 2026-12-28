@@ -478,13 +478,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if (@batch % 128).zero? && @weights.each_value.any? { |_, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !strips?(t) }
         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
       end
-      @gate_up_rows = {}
-      @swiglu_stats = {}
+      @gate_up_rows ||= {}
+      @swiglu_stats ||= {}
       @verify_peaks = {}
       # Attention partials outlive this schedule's preparation: schedules
       # with the same stride and slot count (the verification widths, all
-      # at sixteen slots) share them, as only one runs at a time. A buffer
-      # per width took 1.2 GiB more over the layer groups.
+      # at sixteen slots) share them, and narrower prompt tails reuse the
+      # wider prompt batch's buffer (keeping >16 separate from <=16 so
+      # verification stays out of prefill_span). A buffer per width took
+      # 1.2 GiB more over the layer groups.
       @prompt_partials ||= {}
       @dispatches.each do |kernel, _, args|
         next unless kernel.is_a?(Integer)
@@ -492,10 +494,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           stride = prompt_partial_stride(args)
           slots = prompt_partial_slots(stride)
           @prompt_partials[[stride, slots]] ||= begin
-            buffer = reserve(stride * slots)
-            @strides[buffer] = stride
-            @partial_slots[buffer] = slots
-            buffer
+            reused = @batch > 16 && @prompt_partials.find { |(s, n), _| s == stride && n >= slots && n > 16 }&.last
+            reused || begin
+              buffer = reserve(stride * slots)
+              @strides[buffer] = stride
+              @partial_slots[buffer] = slots
+              buffer
+            end
           end
         elsif kernel >= KERNELS.size && !args[5].zero?
           # Only the buffers of the pair's path (projection_route).

@@ -94,7 +94,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def relocate_extra_schedules(resolve)
+    def relocate_extra_schedules(resolve, prefill: resolve)
       super
       @part_schedules.each_value do |schedule|
         schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
