@@ -28,6 +28,75 @@ class NemoChonkTest < Minitest::Test
     assert_raises(ArgumentError) { NemoChonk::Chat.new([{'role' => 'user', 'content' => 'a'}], effort: 'medium') }
   end
 
+  # Unsloth sends an answer back that ended because the context was full, and the model goes on writing it.
+  def test_an_answer_can_be_continued
+    ask = [{'role' => 'user', 'content' => 'count'}]
+    open = ->(m, before = ask) { NemoChonk::Chat.new([*before, {'role' => 'assistant', **m}], resume: true) }
+    start = unmarked(NemoChonk::Chat.new(ask).prompt)
+    assert_equal "#{start}1 2", unmarked(open.({'content' => '1 2'}).prompt)
+    assert_equal "#{start}[THINK]hm[/THINK]1 2", unmarked(open.({'content' => '1 2', 'reasoning_content' => 'hm'}).prompt)
+    thinking = open.({'content' => '', 'reasoning_content' => 'hm'})
+    assert_equal "#{start}[THINK]hm", unmarked(thinking.prompt)
+    assert thinking.thinking?
+    refute open.({'content' => '1 2', 'reasoning_content' => 'hm'}).thinking?
+    refute NemoChonk::Chat.new([*ask, {'role' => 'assistant', 'content' => '', 'reasoning_content' => 'hm'}]).thinking?
+    earlier = [*ask, {'role' => 'assistant', 'content' => 'a'}, *ask]
+    assert_includes unmarked(open.({'content' => 'b'}, earlier).prompt), 'a</s>'
+    call = {'id' => 'x', 'function' => {'name' => 'f', 'arguments' => '{}'}}
+    assert_raises(ArgumentError) { NemoChonk::Chat.new(ask, resume: true) }
+    assert_raises(ArgumentError) { open.({'content' => '', 'tool_calls' => [call]}) }
+  end
+
+  # What is left after a chat was shortened: no first question, a note in its place, a result without its call.
+  def test_shortened_chats_are_accepted
+    call = {'id' => 'x', 'function' => {'name' => 'f', 'arguments' => '{}'}}
+    prompt = unmarked(NemoChonk::Chat.new([{'role' => 'system', 'content' => 's'}, {'role' => 'assistant', 'content' => '', 'tool_calls' => [call]},
+                                           {'role' => 'tool', 'tool_call_id' => 'x', 'content' => 'one'}, {'role' => 'user', 'content' => 'go on'}]).prompt)
+    assert_includes prompt, '[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]one[/TOOL_RESULTS]'
+    assert prompt.end_with?('[INST]go on[/INST]')
+    assert_includes unmarked(NemoChonk::Chat.new([{'role' => 'tool', 'tool_call_id' => 'gone', 'content' => 'two'}, {'role' => 'user', 'content' => 'q'}]).prompt), '[TOOL_RESULTS]two'
+  end
+
+  # Writes these tokens one after another.
+  class Writer
+    def initialize(ids) = (@ids, @at = ids, -2) # the prompt's two tokens are read one by one
+    def reset = nil
+    def export_state = []
+    def read(tokens) = (yield tokens; @at += 1 if tokens.size == 1)
+    def candidates(_row) = [[@ids.fetch(@at), 1.0]]
+  end
+
+  def answer(ids, budget:, thinking: false)
+    service = NemoChonk::Service.allocate
+    {model: Writer.new(ids), session: nil, think: 1, end_think: 2, call: 3, arguments: 4}.each { |k, v| service.instance_variable_set("@#{k}", v) }
+    session = NemoChonk::Session.new(service.instance_variable_get(:@model))
+    service.instance_variable_set(:@session, session)
+    prepared = NemoChonk::Service::Prepared.new([90, 91], NemoChonk::Sampling.new(top_k: 1), true, nil, budget, thinking)
+    out = Hash.new { |h, k| h[k] = +'' }
+    vocab = NemoChonk::Base::Vocab
+    pieces, ends = vocab.method(:piece), vocab.method(:eog?)
+    vocab.define_singleton_method(:piece) { |_, id| id.chr }
+    vocab.define_singleton_method(:eog?) { |_, id| id.zero? }
+    request = Citri::OpenAI::Request.new(chat: true, seed: 1, stops: [], reuse: true)
+    finish = service.complete(prepared, request, 20, Citri::OpenAI::Timings.new) { |field, text| out[field] << text }
+    [finish, out]
+  ensure
+    vocab.define_singleton_method(:piece, pieces) if pieces
+    vocab.define_singleton_method(:eog?, ends) if ends
+  end
+
+  # Unsloth limits the thinking so that there is room for the answer.
+  def test_thinking_ends_when_its_limit_is_reached
+    text = [1, *'abcdef'.bytes, 2, *'xy'.bytes, 0]
+    assert_equal ['stop', {reasoning_content: 'abcdef', content: 'xy'}], answer(text, budget: nil)
+    assert_equal ['stop', {reasoning_content: 'abcdef', content: 'xy'}], answer(text, budget: 9)
+    finish, out = answer([1, *'abcdef'.bytes, *'xy'.bytes, 0], budget: 3)
+    assert_equal 'stop', finish
+    assert_equal 'abc', out[:reasoning_content]
+    refute_empty out[:content]
+    assert_equal({reasoning_content: 'ab', content: 'c'}, answer([*'ab'.bytes, 2, *'c'.bytes, 0], budget: nil, thinking: true).last)
+  end
+
   def read(*steps, stops: [])
     out = []
     reader = NemoChonk::Service::Reader.new(stops) { |field, value| out << [field, value] }

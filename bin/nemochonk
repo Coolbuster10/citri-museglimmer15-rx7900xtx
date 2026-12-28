@@ -69,6 +69,9 @@ begin
   server.run
   warn format('nemochonk: ready on port %d after %.1f s', port, Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
   stop.pop
+  # Whoever stops this program does not say why, but the memory shows it.
+  short = service.class.available < 9 << 27 # 1.1 GiB. With less than 1 GiB AIMD stops the model
+  service.stop_answers(short ? 'The model was stopped because the memory ran out. Close some apps, then ask again.' : 'The model was unloaded.')
   server.stop(true)
   exit!(0) # the memory goes with the process
 rescue OptionParser::ParseError, ArgumentError, SystemCallError, RuntimeError => e

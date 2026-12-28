@@ -14,7 +14,7 @@ module Citri
         OPEN = "\xFF".b.freeze
         CLOSE = "\xFE".b.freeze
 
-        def initialize(messages, tools: [], tool_choice: 'auto', effort: nil)
+        def initialize(messages, tools: [], tool_choice: 'auto', effort: nil, resume: false)
           raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
           raise ArgumentError, 'tool_choice must be auto or none' unless ['auto', 'none', nil].include?(tool_choice)
           raise ArgumentError, 'tools must be an array' unless tools.nil? || tools.is_a?(Array)
@@ -24,6 +24,18 @@ module Citri
           @messages = messages.each do |m|
             raise ArgumentError, 'invalid chat message' unless m.is_a?(Hash) && ROLES.include?(m['role'])
           end
+          @resume = resume
+          return unless resume
+          unless @messages.last['role'] == 'assistant' && (@messages.last['tool_calls'] || []).empty?
+            raise ArgumentError, 'only the text of an assistant message can be continued'
+          end
+        end
+
+        # Whether the message to continue ends while the model was still thinking.
+        def thinking?
+          return false unless @resume
+          m = @messages.last
+          [nil, '', []].include?(m['content']) && ![nil, ''].include?(m['reasoning_content'] || m['reasoning'])
         end
 
         # The prompt without the token that begins every text, which the tokenizer adds.
@@ -48,7 +60,8 @@ module Citri
             when 'assistant'
               reasoning = m['reasoning_content'] || m['reasoning']
               if reasoning && reasoning != ''
-                out << '[THINK]' << mark(reasoning) << '[/THINK]'
+                out << '[THINK]' << mark(reasoning)
+                out << '[/THINK]' unless thinking? && i + 1 == @messages.size
                 state[:text] = false
               end
               out << content(m, state)
@@ -56,7 +69,7 @@ module Citri
               calls += list(m['tool_calls'], 'tool_calls')
               if last
                 calls.each { |call| out << render_call(call) }
-                out << '</s>'
+                out << '</s>' unless @resume && i + 1 == @messages.size
               end
             when 'tool'
               results << m

@@ -18,7 +18,8 @@ module Citri
         def self.available = File.read('/proc/meminfo')[/^MemAvailable:\s+(\d+)/, 1].to_i << 10
 
         attr_reader :model_id, :context_size, :default_seed, :max_output_tokens
-        Prepared = Struct.new(:ids, :sampling, :chat, :prefix) do
+        # budget: the most tokens of thinking, or nil. thinking: whether the answer begins in the middle of it.
+        Prepared = Struct.new(:ids, :sampling, :chat, :prefix, :budget, :thinking) do
           def prompt_tokens = ids.size
         end
 
@@ -61,16 +62,30 @@ module Citri
             raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
             return Prepared.new(Base::Vocab.tokens(@vocab, text), sampling, false)
           end
-          settings = data.fetch('chat_template_kwargs', nil) || {}
-          raise ArgumentError, 'expected a chat_template_kwargs object' unless settings.is_a?(Hash)
-          chat = Chat.new(data['messages'], tools: data['tools'], tool_choice: data['tool_choice'],
-                          effort: data['reasoning_effort'] || settings['reasoning_effort'] || @reasoning)
+          budget = data['thinking_budget_tokens'] || -1
+          raise ArgumentError, 'thinking_budget_tokens must be an integer of at least -1' unless budget.is_a?(Integer) && budget >= -1
+          chat = chat_of(request)
           ids = Base::Chat.tokens(@vocab, @specials, chat.prompt)
-          Prepared.new(ids, sampling, true, ids.index(@instruction)&.succ)
+          Prepared.new(ids, sampling, true, ids.index(@instruction)&.succ, (budget unless budget == -1), chat.thinking?)
+        end
+
+        def continues_messages? = true
+
+        def render(request) = chat_of(request).prompt.delete(Chat::OPEN + Chat::CLOSE).force_encoding('UTF-8')
+
+        def tokenize(text, special:, parse:) = Base::Vocab.tokens(@vocab, text, parse, special)
+
+        def detokenize(ids)
+          size = @model.gguf.tensors.fetch('token_embd.weight').dims.last
+          raise ArgumentError, 'expected token ids of this model' unless ids.all? { |id| id < size }
+          names = @specials.to_h { |id, text, _| [id, text] }
+          ids.map { |id| (names[id] || Base::Vocab.piece(@vocab, id)).b }.join.force_encoding('UTF-8').scrub
         end
 
         def complete(prepared, request, limit, timings, &emit)
           reader = Reader.new(request.stops, &emit)
+          reader.switch(:reasoning_content) if (thinking = prepared.thinking)
+          thought = 0
           rng = Random.new(request.seed)
           ids = prepared.ids
           known = @session.start(ids, reuse: request.reuse)
@@ -82,7 +97,13 @@ module Citri
           text = Continuation.new(@session, (Draft.new(ids) if @draft))
           row = 0
           while timings.predicted_n < limit
-            id = prepared.sampling.greedy? ? @model.greedy(row) : prepared.sampling.draw(@model.candidates(row), recent, rng)
+            id = if thinking && prepared.budget && thought >= prepared.budget
+                   @end_think # room for the answer
+                 else
+                   prepared.sampling.greedy? ? @model.greedy(row) : prepared.sampling.draw(@model.candidates(row), recent, rng)
+                 end
+            thought += 1 if thinking
+            thinking = id == @think || thinking && id != @end_think
             timings.record_token
             if Base::Vocab.eog?(@vocab, id) || !write(reader, id, prepared.chat)
               finish = 'stop'
@@ -105,6 +126,14 @@ module Citri
         end
 
         private
+
+        def chat_of(request)
+          data = request.data
+          settings = data.fetch('chat_template_kwargs', nil) || {}
+          raise ArgumentError, 'expected a chat_template_kwargs object' unless settings.is_a?(Hash)
+          Chat.new(data['messages'], tools: data['tools'], tool_choice: data['tool_choice'], resume: data['continue_final_message'],
+                   effort: data['reasoning_effort'] || settings['reasoning_effort'] || @reasoning)
+        end
 
         def write(reader, id, chat)
           case (id if chat)
