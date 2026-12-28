@@ -14,6 +14,8 @@ float weightf(uint at) { return uintBitsToFloat(w[at]); }
 float readf(uint at) { return uintBitsToFloat(a[at]); }
 void put(uint at,float x) { a[at]=floatBitsToUint(x); }
 float bf16(uint base,uint i) { return uintBitsToFloat(((w[base+i/2]>>(16*(i&1)))&0xffff)<<16); }
+vec4 signed_bytes(uint x) { return vec4(ivec4(int(x)<<24,int(x)<<16,int(x)<<8,int(x))>>24); }
+float half_at(uint at,uint i) { return unpackHalf2x16(w[at+i/2]>>(16*(i&1))).x; }
 #ifdef EMIT
 // A projection's input, 32 elements per subgroup. For one token: a scale, signed bytes and
 // their sum (ten words). For a batch's matrix kernels: binary16 in the order of weight_pair

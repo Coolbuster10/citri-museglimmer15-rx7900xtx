@@ -13,12 +13,12 @@ void main() {
     if(sub>=n) return;
     vec4 q[16][2];
     [[unroll]] for(uint h=0;h<16;h++) [[unroll]] for(uint j=0;j<2;j++) {
-        uint at=q0+256*h+128*j+2*lane;
-        q[h][j]=vec4(readf(at),readf(at+1),readf(at+64),readf(at+65));
+        uint at=q0+256*h+128*j+4*lane;
+        q[h][j]=vec4(readf(at),readf(at+1),readf(at+2),readf(at+3));
     }
     for(uint i=sub;i<n;i+=subs) {
-        uint at=p.kcache+128*(t>p.limit ? a[p.chosen+p.limit*TOKEN+i] : i)+lane;
-        vec4 x=vec4(unpackHalf2x16(w[at]),unpackHalf2x16(w[at+32])),y=vec4(unpackHalf2x16(w[at+64]),unpackHalf2x16(w[at+96]));
+        uint at=p.kcache+66*(t>p.limit ? a[p.chosen+p.limit*TOKEN+i] : i);
+        vec4 x=signed_bytes(w[at+2+lane])*half_at(at,lane/16),y=signed_bytes(w[at+34+lane])*half_at(at,2+lane/16);
         [[unroll]] for(uint g=0;g<4;g++) {
             vec4 s;
             [[unroll]] for(uint h=0;h<4;h++) s[h]=dot(q[4*g+h][0],x)+dot(q[4*g+h][1],y);

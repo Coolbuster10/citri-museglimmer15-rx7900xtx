@@ -14,7 +14,9 @@ void main() {
     vec2 sum[16];
     [[unroll]] for(uint h=0;h<16;h++) sum[h]=vec2(0);
     for(uint i=part;i<n;i+=parts) {
-        vec2 v=unpackHalf2x16(w[p.vcache+128*(t>p.limit ? a[p.chosen+p.limit*TOKEN+i] : i)+32*gl_WorkGroupID.x+lane]);
+        uint at=p.vcache+66*(t>p.limit ? a[p.chosen+p.limit*TOKEN+i] : i);
+        vec4 four=signed_bytes(w[at+2+16*gl_WorkGroupID.x+lane/2]);
+        vec2 v=((lane&1)==0 ? four.xy : four.zw)*half_at(at,gl_WorkGroupID.x);
         [[unroll]] for(uint h=0;h<16;h++) sum[h]+=v*readf(probs+h*p.limit+i);
     }
     [[unroll]] for(uint h=0;h<16;h++) {

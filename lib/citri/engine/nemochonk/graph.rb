@@ -64,7 +64,8 @@ module Citri
         PARTS = 16     # partial sums of an attention head
         CHUNK = 32     # tokens of a batch whose attention runs at once
         RING = 4
-        CACHED = 8 * 1280 # bytes of the attention caches for a token
+        CACHE_WORDS = {keys: 66, values: 66, index: 33}.freeze # for a token and layer: bytes, with a scale for each 64
+        CACHED = 8 * 4 * CACHE_WORDS.values.sum # bytes of the attention caches for a token
         TILED = %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS Q8_0].freeze
         PLAIN = %w[IQ1_S IQ1_M].freeze
         CANDIDATES = 1024 # tokens that the CPU samples from
@@ -74,7 +75,7 @@ module Citri
         def self.split(model, layers, capacity, limit: 4_000_000_000)
           groups, bytes = [[]], 0
           layers.each do |l|
-            size = model.tensors.each_value.sum { |t| t.name.start_with?("blk.#{l}.") ? stored_bytes(t) : 0 } + capacity * 1280 + 1_000_000
+            size = model.tensors.each_value.sum { |t| t.name.start_with?("blk.#{l}.") ? stored_bytes(t) : 0 } + capacity * CACHED / 8 + 1_000_000
             if bytes + size > limit
               groups << []
               bytes = 0
@@ -187,7 +188,8 @@ module Citri
           @kept[[@layer, name]] ||= reserve(words).tap { |offset| @state << [offset, words] }
         end
 
-        def cache(name, words)
+        def cache(name)
+          words = CACHE_WORDS.fetch(name)
           @kept[[@layer, name]] ||= reserve(@capacity * words).tap { |offset| @caches << [offset, words] }
         end
 
@@ -392,7 +394,7 @@ module Citri
         def attention(routed)
           x, quant = reading(0)
           q, k, v = @work[:query, 4096, set: :attention], @work[:key, 256, set: :attention], @work[:value, 256, set: :attention]
-          keys, values, index_keys = cache(:keys, 128), cache(:values, 128), cache(:index, 64)
+          keys, values, index_keys = cache(:keys), cache(:values), cache(:index)
           index, out_quant, update = @work[:index, 128, set: :attention], @work[:attention_quant, 128 * 16, set: :attention], @work[:update, @width]
           rows = [@tokens, CHUNK].min
           scores, partial = @work[:scores, 16 * SPARSE, rows: CHUNK, set: :attention], @work[:partial, PARTS * 4096, rows: CHUNK, set: :attention]

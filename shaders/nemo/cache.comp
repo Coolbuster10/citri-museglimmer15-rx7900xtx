@@ -1,21 +1,34 @@
 #version 460
 #include "common.glsl"
-// Stores a token's key and value (256 each) and its indexer key (128, layer-normed) as binary16.
+#extension GL_KHR_shader_subgroup_clustered : require
+// Stores a token's key and value (256 each) and its indexer key (128, layer-normed) as signed
+// bytes. Each 64 elements share a scale, a binary16 in front of the row's bytes.
 layout(local_size_x=32) in;
 layout(push_constant) uniform Params { uint k,v,kcache,vcache,index,index_cache,scale,bias,eps; } p;
+uint lane=gl_SubgroupInvocationID;
+// 128 elements, four per lane; the scales of the two halves go to word `header`.
+void store(uint header,uint at,vec4 x) {
+    vec4 size=abs(x);
+    float top=subgroupClusteredMax(max(max(size.x,size.y),max(size.z,size.w)),16)/127.0;
+    uint half_scale=packHalf2x16(vec2(top,0));
+    float scale=unpackHalf2x16(half_scale).x;
+    ivec4 code=scale==0 ? ivec4(0) : clamp(ivec4(roundEven(x/scale)),-127,127);
+    w[at+lane]=(uint(code.x)&255)|((uint(code.y)&255)<<8)|((uint(code.z)&255)<<16)|(uint(code.w)<<24);
+    uint other=subgroupShuffleXor(half_scale,16);
+    if(lane==0) w[header]=half_scale|(other<<16);
+}
 void main() {
     if(TOKEN>=COUNT) return;
-    uint lane=gl_LocalInvocationID.x,t=POSITION+TOKEN,k=p.k+256*TOKEN,v=p.v+256*TOKEN;
-    [[unroll]] for(uint b=0;b<4;b++) {
-        uint i=32*b+lane;
-        w[p.kcache+128*t+i]=packHalf2x16(vec2(readf(k+2*i),readf(k+2*i+1)));
-        w[p.vcache+128*t+i]=packHalf2x16(vec2(readf(v+2*i),readf(v+2*i+1)));
+    uint t=POSITION+TOKEN,k=p.k+256*TOKEN+4*lane,v=p.v+256*TOKEN+4*lane;
+    [[unroll]] for(uint b=0;b<2;b++) {
+        uint i=128*b;
+        store(p.kcache+66*t+b,p.kcache+66*t+2+32*b,vec4(readf(k+i),readf(k+i+1),readf(k+i+2),readf(k+i+3)));
+        store(p.vcache+66*t+b,p.vcache+66*t+2+32*b,vec4(readf(v+i),readf(v+i+1),readf(v+i+2),readf(v+i+3)));
     }
     vec4 x;
     [[unroll]] for(uint j=0;j<4;j++) x[j]=readf(p.index+128*TOKEN+4*lane+j);
     x-=subgroupAdd(dot(x,vec4(1)))/128.0;
     x*=inversesqrt(subgroupAdd(dot(x,x))/128.0+uintBitsToFloat(p.eps));
     [[unroll]] for(uint j=0;j<4;j++) x[j]=x[j]*weightf(p.scale+4*lane+j)+weightf(p.bias+4*lane+j);
-    w[p.index_cache+64*t+2*lane]=packHalf2x16(x.xy);
-    w[p.index_cache+64*t+2*lane+1]=packHalf2x16(x.zw);
+    store(p.index_cache+33*t,p.index_cache+33*t+1,x);
 }
