@@ -117,7 +117,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     REST_MS = 1.0
     WINDOW = 2048
     def self.verify_ms(position,wide)
-      base,full,sliding = wide ? [20.77,53.8e-6,295e-6] : [19.23,25.4e-6,160e-6]
+      base,full,sliding = wide ? [19.97,53.8e-6,295e-6] : [19.77,25.4e-6,160e-6]
       base+full*position+sliding*[position,WINDOW].min
     end
 
