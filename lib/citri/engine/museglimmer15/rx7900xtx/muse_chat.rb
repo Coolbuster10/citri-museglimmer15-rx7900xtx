@@ -131,17 +131,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     QUOTED = %q{(?:"([^"]*)"|'([^']*)')}
-    INVOKE = /<\s*atem\s*:\s*invoke(?:\s+name\s*=\s*#{QUOTED})?\s*>\s*/
+    INVOKE = /<\s*atem\s*:\s*invoke(?:(?:\s+name)?\s*=\s*#{QUOTED})?\s*>\s*/
     INVOKE_END = %r{\A<\s*/\s*atem\s*:\s*invoke\s*>}
     PARAMETER = %r{\A<\s*atem\s*:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem\s*:\s*parameter\s*>\s*}m
     BLOCK_TAG = %r{\s*<\s*/?\s*atem\s*:\s*function_calls\s*>\s*}
+    # A block that ends with the call's closing tag again, not its own.
+    BLOCK_END = %r{\A\s*<\s*/\s*atem\s*:\s*invoke\s*>\s*\z}
     # Any other tag, or the start of one at the end of the text.
     OTHER_TAG = %r{<\s*/?\s*(?:atem\s*:|(?:a(?:t(?:em?)?)?)?\z)}
 
     # The function calls of a message to RECIPIENT that parse_call refuses,
     # and the text around them: several calls, spaces inside tags, single
-    # quotes, names that differ from a tool's in their namespace, and calls
-    # with no name, which take the recipient's. Nil unless every call in the
+    # quotes, names that differ from a tool's in their namespace, calls with
+    # no name, which take the recipient's, <atem:invoke="name">, and a block
+    # closed by a second </atem:invoke>. Nil unless every call in the
     # message is complete and names a known function, so that no call is lost
     # and none runs with part of its arguments. After a broken parameter,
     # values cannot be told from tags, so none is skipped.
@@ -156,6 +159,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         calls << function_call(name, args)
         rest = closing.post_match
       end
+      # A value cut short at a tag inside it leaves </atem:parameter> here too.
+      rest = '' if around.scan(BLOCK_TAG).size == 1 && rest.match?(BLOCK_END)
       around = (around << rest).gsub(BLOCK_TAG, "\n").strip
       [calls, around] unless calls.empty? || around.match?(OTHER_TAG)
     end

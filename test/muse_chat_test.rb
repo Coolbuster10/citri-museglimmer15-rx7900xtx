@@ -144,6 +144,17 @@ class MuseChatTest < Minitest::Test
     assert_equal [['get_weather', {'city'=>shown}]], names.("Hi\n#{block(invoke('get_weather', shown))}")
     # A call cut off by max_tokens stays text.
     assert_nil names.(block(invoke)[0...-30])
+    # From famewolf's #26: the name without its attribute, and the block closed
+    # by the call's tag.
+    slipped = "<atem:function_calls>\n<atem:invoke=\"get_weather\">\n#{city}\n#{days}\n</atem:invoke>\n</atem:invoke>"
+    assert_nil chat.parse_call(slipped, 'get_weather')
+    calls, around = chat.parse_calls(slipped, 'get_weather')
+    assert_equal [[['get_weather', {'city'=>'Paris', 'days'=>3}]], ''], [calls.map { |c| [c.dig(:function, :name), JSON.parse(c.dig(:function, :arguments))] }, around]
+    # A value that shows the end of a call is not cut there.
+    assert_nil names.(slipped.sub('Paris', "Paris</atem:parameter>\n</atem:invoke>"))
+    # Only the end of an open block may be wrong.
+    assert_nil names.("#{slipped}\n</atem:invoke>")
+    assert_nil names.(slipped.delete_prefix("<atem:function_calls>\n"))
   end
 
   # The server maps a Muse turn's messages to reasoning, content and calls.
