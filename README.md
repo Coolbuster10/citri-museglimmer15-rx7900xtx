@@ -1,5 +1,7 @@
 # Citri for Muse Glimmer 1.5
 
+> This branch of a fork adds an engine for NemoChonk Nano 95B: see [README-NEMOCHONK.md](README-NEMOCHONK.md).
+
 Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector.
 
 The table below shows the throughput in tokens/s on an RX 7900 XTX with [Strata's frozen 65,024-token prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) (59,253 Muse Glimmer tokens) in the default 256K window. Decode is the mean over runs at temperature 1 with different seeds (± standard deviation), as DFlash2's speed depends on the text.
