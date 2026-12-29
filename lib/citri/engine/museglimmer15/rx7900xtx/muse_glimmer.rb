@@ -60,23 +60,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       mark_independent_projections
     end
 
-    # The penalties and, for each row, the recent tokens they apply to: none
-    # without a history. The head serves every request, so they are inputs.
-    def write_penalties(arena, sampling, history, ids)
+    # The penalties and, for each row, the recent tokens they apply to: the
+    # history's and those of the rows it sees (as bits, its own among them), or
+    # none without a history. The head serves every request, so they are inputs.
+    def write_penalties(arena, sampling, history, ids, seen)
       penalties = [sampling&.presence_penalty || 0.0, sampling&.repetition_penalty || 1.0].pack('e2')
-      unless history
-        row = "\xff".b*(4*Sampling::HISTORY) + penalties
-        arena[@penalty_input*4, row.bytesize*ids.size] = row*ids.size
-        return
-      end
-      rows = ids.map do |id|
-        history = (history + [id]).last(Sampling::HISTORY)
-        unique = history.uniq
-        unique.fill(0xffffffff, unique.size...Sampling::HISTORY).pack('L<*') + penalties
-      end
-      data = rows.join
-      arena[@penalty_input*4,data.bytesize] = data
-      history
+      data = seen.first(ids.size).map do |bits|
+        recent = history ? (history + ids.select.with_index { |_, row| bits[row] == 1 }).last(Sampling::HISTORY).uniq : []
+        recent.fill(0xffffffff, recent.size...Sampling::HISTORY).pack('L<*') + penalties
+      end.join
+      arena[@penalty_input*4, data.bytesize] = data
     end
 
     private

@@ -117,7 +117,7 @@ A simulation on recorded rounds, comparing each set of rows with the text that f
 
 ### The likeliest tree
 
-The cutoffs above (`MIN_SURVIVAL`, `LONG_SURVIVAL` and `WIDE_GAIN`) are now used only for requests with penalties, which still verify one drawn chain; `WIDE_GAIN` is gone. Other rounds draw nothing from the drafter. From the anchor alone, `DFlash2.tree` takes again and again the token with the highest chance among those that follow a token already taken, a token's chance being the product along its path. The target draws each token itself, and the round goes on while the tree holds it.
+The cutoffs above (`MIN_SURVIVAL`, `LONG_SURVIVAL` and `WIDE_GAIN`) are gone, and rounds draw nothing from the drafter. From the anchor alone, `DFlash2.tree` takes again and again the token with the highest chance among those that follow a token already taken, a token's chance being the product along its path. The target draws each token itself, and the round goes on while the tree holds it.
 
 The drafter is surer than it is right: at later positions, of the tokens it gives 43% to, 23% are the target's, and of those at 91%, 62%. The chances are therefore corrected by odds = scale × odds^power, fitted to 8,500 recorded rounds of nine prompts (`DFlash2::TRUST`). Leaving a prompt out of the fit changes its simulated speed by 0.15%, and without the correction the tree is no faster than the cutoffs.
 

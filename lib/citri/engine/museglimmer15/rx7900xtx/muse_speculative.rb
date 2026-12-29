@@ -148,7 +148,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # anchor's deferred injection must be pending in the drafter. between is
   # called between rounds, and may save the state of both and restore it.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival, between: nil)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, between: nil)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -165,25 +165,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        proposals, ids, parents = [], [], nil
-        if fits && sampling.penalties?
-          # Penalties count the tokens before each row, for a chain of rows.
-          proposals = DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival)
-          ids = proposals.map(&:first)
-        elsif fits
-          ids, parents, ms = DFlash2.tree(d, pos, anchor, fits, sampling, pace)
-        end
+        ids, parents, ms = fits ? DFlash2.tree(d, pos, anchor, fits, sampling, pace) : [[], nil, nil]
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
-        good, next_id, sampling = DFlash2.accept(proposals, rows.first(1+proposals.size), sampling, rng)
-        path = (1..good).to_a
-        if parents
-          more, next_id, sampling = DFlash2.follow(ids, parents, rows, good, next_id, sampling, rng)
-          path += more
-          pace.add(path.size+1, ms)
-        end
+        path, next_id, sampling = DFlash2.follow(ids, parents, rows, sampling, rng)
+        pace.add(path.size+1, ms) if ms
         v.commit([0]+path)
         good = path.size
         t = clock.call

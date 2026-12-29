@@ -419,6 +419,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def step(id)
       row = forward([id], 0, true).first
+      @history = (@history + plain([id])).last(Sampling::HISTORY) if @history
       @tokens&.push(id)
       row
     end
@@ -523,8 +524,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       if head && @candidates.positive?
         g, _, a = @active.last
-        history = g.write_penalties(a, @sampling, @history, ids)
-        @history = history unless @pending
+        g.write_penalties(a, @sampling, @history, ids, seen_words.unpack('L<*'))
       end
       # Prompt batches take long enough to wait for asleep.
       Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode, pad <= 16))

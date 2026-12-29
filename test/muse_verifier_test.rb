@@ -77,4 +77,30 @@ class MuseVerifierTest < Minitest::Test
     probe.prefill(Array.new(200, 1), tails: true)
     assert_equal [[200, 1, 256]], probe.calls
   end
+
+  # The tokens each row's penalties count, as written for the output head.
+  def penalized(history, ids, parents)
+    verifier = Probe.new
+    seen = parents ? verifier.send(:branch_words, ids.size, 16, parents).last : verifier.send(:chain_words, ids.size, 16)
+    written = nil
+    arena = Object.new
+    arena.define_singleton_method(:[]=) { |_, _, data| written = data }
+    head = M::MuseGlimmer.allocate
+    head.instance_variable_set(:@penalty_input, 0)
+    head.write_penalties(arena, M::Sampling.new(presence_penalty: 0.25, repetition_penalty: 1.5), history, ids, seen.unpack('L<*'))
+    size = M::Sampling::HISTORY
+    written.unpack("L<#{size}e2"*ids.size).each_slice(size+2).map do |row|
+      assert_equal [0.25, 1.5], row.last(2)
+      row.first(size) - [0xffffffff]
+    end
+  end
+
+  def test_penalties_count_the_tokens_of_a_rows_own_branch
+    assert_equal [[7, 1], [7, 1, 2], [7, 1, 2, 3], [7, 1, 4], [7, 1, 4, 5]], penalized([7], [1, 2, 3, 4, 5], [nil, 0, 1, 0, 3])
+    assert_equal [[7, 1], [7, 1, 2], [7, 1, 2, 3]], penalized([7], [1, 2, 3], nil)
+    # The oldest tokens leave, and none counts twice.
+    history = (100...100+M::Sampling::HISTORY).to_a
+    assert_equal [history.drop(1)+[1], history.drop(2)+[1, 2], history.drop(2)+[1]], penalized(history, [1, 2, 1], [nil, 0, 0])
+    assert_equal [[], []], penalized(nil, [1, 2], nil)
+  end
 end

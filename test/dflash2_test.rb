@@ -29,28 +29,6 @@ class DFlash2Test < Minitest::Test
     end
   end
 
-  def propose(confidences, width: 16)
-    drafter = Drafter.new(confidences)
-    greedy = M::Sampling.new(temperature: 0)
-    ids = M::DFlash2.propose(drafter, 0, 1, width, greedy, Random.new(1), M::DFlash2::MIN_SURVIVAL).map(&:first)
-    [ids, drafter.rests]
-  end
-
-  def test_a_long_round_needs_seven_likely_proposals
-    assert_equal [(100...115).to_a, 1], propose([0.95]*15)
-    # 0.95**7 is above LONG_SURVIVAL and 0.9**7 below it.
-    assert_equal [(100...107).to_a, 0], propose([0.9]*15)
-    assert_equal [(100...107).to_a, 0], propose([0.95]*15, width: 8)
-  end
-
-  def test_a_round_ends_when_a_proposal_is_unlikely_to_count
-    # 0.5**3 is above MIN_SURVIVAL and 0.5**4 below it.
-    assert_equal [(100...103).to_a, 0], propose([0.5]*15)
-    assert_equal [(100...107).to_a, 0], propose([0.9]*3 + [0.3] + [0.9]*11)
-    # A long round's rows cost the same whether they hold proposals or not.
-    assert_equal [(100...115).to_a, 1], propose([0.95]*9 + [0.2]*6)
-  end
-
   # Rounds over a toy target whose next token depends on the two before it.
   # Its drafter's scores are unrelated to it.
   class Toy
@@ -77,8 +55,7 @@ class DFlash2Test < Minitest::Test
       texts = [[0, anchor]]
       ids.each_with_index { |id, i| texts << texts[parents[i+1]]+[id] }
       rows = texts.map { |text| row(text) }
-      _, id, sampling = M::DFlash2.accept([], rows.first(1), sampling, rng)
-      path, id, = M::DFlash2.follow(ids, parents, rows, 0, id, sampling, rng)
+      path, id, = M::DFlash2.follow(ids, parents, rows, sampling, rng)
       @followed = @followed.to_i + path.size
       path.map { |r| ids[r-1] }+[id]
     end
