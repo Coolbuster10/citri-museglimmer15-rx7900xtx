@@ -54,9 +54,9 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
 // Keys key-major ([key][channel]); values channel-major ([channel][key]),
 // as FP16 pairs in words. Both are row-major A operands, with rows padded
 // so that the sixteen rows of a tile load fall in different shared-memory
-// banks.
-#define KEY_STRIDE ((DIM+4)/2)
-#define VALUE_STRIDE ((KEYS+4)/2)
+// banks. Vulkan requires strides of whole 16 bytes, and Mesa relies on it.
+#define KEY_STRIDE ((DIM+8)/2)
+#define VALUE_STRIDE ((KEYS+8)/2)
 #define VALUES (KEYS*KEY_STRIDE)
 #ifdef ROLES
 // The keys of a step; the values, weights (P^T: [head][tile][token][key]) and
