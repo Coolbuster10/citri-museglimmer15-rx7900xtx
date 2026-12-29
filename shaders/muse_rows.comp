@@ -48,11 +48,11 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 #define PACKED (packed!=0)
 #define ROWS_USED p.tokens
 #endif
-#if TOKENS == 8
-#define B_STEP 2
-shared float part[KSPLIT*32*TOKENS];
-#else
 shared float part[KSPLIT*32*MATS*TOKENS];
+// Eight rows of one matrix load a group's weights in two halves, which takes
+// fewer registers. It is slower for SWIGLU with Mesa 25.2.
+#if TOKENS == 8 && !defined(SWIGLU)
+#define HALVES
 #endif
 
 void main() {
@@ -66,7 +66,7 @@ void main() {
     float acc[MATS][TOKENS];
     [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint t=0;t<TOKENS;t++) acc[m][t]=0;
     for(uint g=wave;g<groups;g+=KSPLIT) {
-#if TOKENS == 8
+#ifdef HALVES
         uint factors[MATS];
         [[unroll]] for(uint m=0;m<MATS;m++) factors[m]=words[at[m]+blocks*64+16*g+strip_row];
 #else
@@ -84,17 +84,14 @@ void main() {
         }
         uint group_at=p.qx+g*72*TOKENS;
         if(PACKED) [[unroll]] for(uint t=0;t<TOKENS;t++) [[unroll]] for(uint b=0;b<8;b++) total[t]+=int(words[group_at+64*TOKENS+8*t+b]);
-        // Stream two weight blocks at a time for eight rows. Keep the
-        // original load order for narrower variants.
-#if TOKENS == 8
-        [[unroll]] for(uint b0=0;b0<8;b0+=B_STEP) {
-            uvec4 q[MATS][B_STEP];
-            [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint s=0;s<B_STEP;s++)
-                q[m][s]=quads[at[m]/4+(8*g+b0+s)*16+strip_row];
-            [[unroll]] for(uint s=0;s<B_STEP;s++) {
-                uint b=b0+s;
-                uvec4 low[MATS], high[MATS];
-                [[unroll]] for(uint m=0;m<MATS;m++) { low[m]=q[m][s]&0x0f0f0f0fu; high[m]=(q[m][s]>>4)&0x0f0f0f0fu; }
+#ifdef HALVES
+        [[unroll]] for(uint half_at=0;half_at<8;half_at+=4) {
+        uvec4 q[MATS][4];
+        [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint i=0;i<4;i++) q[m][i]=quads[at[m]/4+(8*g+half_at+i)*16+strip_row];
+        [[unroll]] for(uint i=0;i<4;i++) {
+            uint b=half_at+i;
+            uvec4 low[MATS], high[MATS];
+            [[unroll]] for(uint m=0;m<MATS;m++) { low[m]=q[m][i]&0x0f0f0f0fu; high[m]=(q[m][i]>>4)&0x0f0f0f0fu; }
 #else
         [[unroll]] for(uint b=0;b<8;b++) {
             uvec4 low[MATS], high[MATS];
@@ -112,7 +109,7 @@ void main() {
                 }
             }
         }
-#if TOKENS == 8
+#ifdef HALVES
         }
 #endif
         [[unroll]] for(uint m=0;m<MATS;m++) {
@@ -120,25 +117,6 @@ void main() {
             [[unroll]] for(uint t=0;t<TOKENS;t++) acc[m][t]=fma(f.x,float(sums[m][t]),fma(f.y,float(total[t]),acc[m][t]));
         }
     }
-#if TOKENS == 8
-#ifndef SWIGLU
-    if(p.stats!=0 && gl_WorkGroupID.x==0 && wave==KSPLIT-1) for(uint i=lane;i<64*ROWS_USED;i+=32) w[p.stats+i]=0;
-#endif
-    precise float value[MATS];
-    float scale=wave<TOKENS && wave<ROWS_USED ? uintBitsToFloat(words[PACKED ? p.qx+groups*72*TOKENS+wave : p.qx+wave*blocks*10]) : 0.0;
-    [[unroll]] for(uint m=0;m<MATS;m++) {
-        [[unroll]] for(uint t=0;t<TOKENS;t++) part[(t*KSPLIT+wave)*32+lane]=acc[m][t];
-        barrier();
-        if(wave<TOKENS && wave<ROWS_USED) {
-            precise float sum=0;
-            [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=part[(wave*KSPLIT+u)*32+lane];
-            value[m]=sum*scale;
-        }
-        if(m+1<MATS) barrier();
-    }
-    if(wave>=TOKENS || wave>=ROWS_USED) return;
-    uint t=wave;
-#else
     [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint t=0;t<TOKENS;t++) part[((m*TOKENS+t)*KSPLIT+wave)*32+lane]=acc[m][t];
     barrier();
 #ifndef SWIGLU
@@ -154,7 +132,6 @@ void main() {
         [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=part[((m*TOKENS+t)*KSPLIT+u)*32+lane];
         value[m]=sum*scale;
     }
-#endif
 #ifdef SWIGLU
     precise float v=value[0]/(1.0+exp(-value[0]))*value[1];
     if(p.stats!=0) {
