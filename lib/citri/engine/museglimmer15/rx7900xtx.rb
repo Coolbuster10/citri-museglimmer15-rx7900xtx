@@ -226,6 +226,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         else
           found = []
         end
+        # A call cut off by the token limit is not the model's mistake.
+        if found.empty? && timings.predicted_n < limit
+          warn "citri: unreadable call to #{call_recipient}, returned as text: #{body.inspect}" \
+               "#{' (--enable-tolerant-tool-calls can rescue some broken calls)' unless @tolerant_tool_calls}"
+        end
         if found.empty? || !body.empty?
           content = text.call(:content)
           throw :stop, 'stop' unless content.write(body)

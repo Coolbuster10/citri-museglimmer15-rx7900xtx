@@ -128,7 +128,7 @@ class MuseChatTest < Minitest::Test
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
 
-  def reply(tokens, pieces, tools: [], tolerant: false)
+  def reply(tokens, pieces, tools: [], tolerant: false, **request)
     server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
     {context_size: 4096, model_id: 'muse', reasoning: 'low', default_seed: 1, sampling_options: {}, specials: [],
      message_start: START, message_body: BODY, message_end: ENDING, draft: nil, parallel: 1, tolerant_tool_calls: tolerant}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
@@ -144,7 +144,7 @@ class MuseChatTest < Minitest::Test
     cache.define_singleton_method(:known_tokens) { |_| [[], 0] }
     server.instance_variable_set(:@cache, cache)
     env = Rack::MockRequest.env_for('/v1/chat/completions', method: 'POST', 'CONTENT_TYPE' => 'application/json',
-                                    input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools))
+                                    input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools, **request))
     _, _, body = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:tokens, [11, 12]) do
       Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:piece, ->(_, i) { PIECES[i] || pieces.fetch(i) }) { server.call(env) }
     end
@@ -229,5 +229,21 @@ class MuseChatTest < Minitest::Test
     cut = body[0, body.index('Rome')+2]
     choice = reply([0, BODY, 1], ['assistant to=get_weather', cut], tools: [WEATHER], tolerant: true)
     assert_equal [cut, nil], choice['message'].values_at('content', 'tool_calls')
+  end
+
+  def test_unreadable_calls_are_logged
+    log = lambda do |recipient, body, **options|
+      _, err = capture_io { reply([0, BODY, 1, ENDING], ["assistant to=#{recipient}", body], tools: [WEATHER], **options) }
+      err.lines.grep(/unreadable/)
+    end
+    # The form of issue #26: the function's name in a parameter's tag.
+    body = %(<atem:parameter name="invoke">get_weather</atem:parameter>\n<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>)
+    line = "citri: unreadable call to get_weather, returned as text: #{body.inspect}"
+    assert_equal ["#{line} (--enable-tolerant-tool-calls can rescue some broken calls)\n"], log.('get_weather', body)
+    assert_equal ["#{line}\n"], log.('get_weather', body, tolerant: true)
+    assert_empty log.('get_weather', block(invoke))
+    assert_empty log.('user', body)
+    # Cut off by max_tokens.
+    assert_empty log.('get_weather', body, max_tokens: 4)
   end
 end
