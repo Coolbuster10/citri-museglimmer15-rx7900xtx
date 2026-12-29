@@ -49,6 +49,11 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 #define ROWS_USED p.tokens
 #endif
 shared float part[KSPLIT*32*MATS*TOKENS];
+// Eight rows of one matrix load a group's weights in two halves, which takes
+// fewer registers. It is slower for SWIGLU with Mesa 25.2.
+#if TOKENS == 8 && !defined(SWIGLU)
+#define HALVES
+#endif
 
 void main() {
     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, blocks=p.cols/32, groups=blocks/8;
@@ -61,12 +66,17 @@ void main() {
     float acc[MATS][TOKENS];
     [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint t=0;t<TOKENS;t++) acc[m][t]=0;
     for(uint g=wave;g<groups;g+=KSPLIT) {
+#ifdef HALVES
+        uint factors[MATS];
+        [[unroll]] for(uint m=0;m<MATS;m++) factors[m]=words[at[m]+blocks*64+16*g+strip_row];
+#else
         uvec4 q[MATS][8];
         uint factors[MATS];
         [[unroll]] for(uint m=0;m<MATS;m++) {
             [[unroll]] for(uint b=0;b<8;b++) q[m][b]=quads[at[m]/4+(8*g+b)*16+strip_row];
             factors[m]=words[at[m]+blocks*64+16*g+strip_row];
         }
+#endif
         int sums[MATS][TOKENS], total[TOKENS];
         [[unroll]] for(uint t=0;t<TOKENS;t++) {
             total[t]=0;
@@ -74,9 +84,19 @@ void main() {
         }
         uint group_at=p.qx+g*72*TOKENS;
         if(PACKED) [[unroll]] for(uint t=0;t<TOKENS;t++) [[unroll]] for(uint b=0;b<8;b++) total[t]+=int(words[group_at+64*TOKENS+8*t+b]);
+#ifdef HALVES
+        [[unroll]] for(uint half_at=0;half_at<8;half_at+=4) {
+        uvec4 q[MATS][4];
+        [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint i=0;i<4;i++) q[m][i]=quads[at[m]/4+(8*g+half_at+i)*16+strip_row];
+        [[unroll]] for(uint i=0;i<4;i++) {
+            uint b=half_at+i;
+            uvec4 low[MATS], high[MATS];
+            [[unroll]] for(uint m=0;m<MATS;m++) { low[m]=q[m][i]&0x0f0f0f0fu; high[m]=(q[m][i]>>4)&0x0f0f0f0fu; }
+#else
         [[unroll]] for(uint b=0;b<8;b++) {
             uvec4 low[MATS], high[MATS];
             [[unroll]] for(uint m=0;m<MATS;m++) { low[m]=q[m][b]&0x0f0f0f0fu; high[m]=(q[m][b]>>4)&0x0f0f0f0fu; }
+#endif
             [[unroll]] for(uint t=0;t<TOKENS;t++) {
                 int x[8];
                 uint block=p.qx+(t*blocks+8*g+b)*10;
@@ -89,6 +109,9 @@ void main() {
                 }
             }
         }
+#ifdef HALVES
+        }
+#endif
         [[unroll]] for(uint m=0;m<MATS;m++) {
             vec2 f=unpackHalf2x16(factors[m]);
             [[unroll]] for(uint t=0;t<TOKENS;t++) acc[m][t]=fma(f.x,float(sums[m][t]),fma(f.y,float(total[t]),acc[m][t]));
