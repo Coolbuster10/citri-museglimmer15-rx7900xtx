@@ -68,7 +68,7 @@ class NemoChonkTest < Minitest::Test
 
   def answer(ids, budget:, thinking: false)
     service = NemoChonk::Service.allocate
-    {model: Writer.new(ids), session: nil, think: 1, end_think: 2, call: 3, arguments: 4}.each { |k, v| service.instance_variable_set("@#{k}", v) }
+    {model: Writer.new(ids), session: nil, think: 1, end_think: 2, call: 3, arguments: 4, end: 0, specials: []}.each { |k, v| service.instance_variable_set("@#{k}", v) }
     session = NemoChonk::Session.new(service.instance_variable_get(:@model))
     service.instance_variable_set(:@session, session)
     prepared = NemoChonk::Service::Prepared.new([90, 91], NemoChonk::Sampling.new(top_k: 1), true, nil, budget, thinking)
@@ -100,20 +100,165 @@ class NemoChonkTest < Minitest::Test
   def read(*steps, stops: [])
     out = []
     reader = NemoChonk::Service::Reader.new(stops) { |field, value| out << [field, value] }
-    steps.each { |s| s.is_a?(Symbol) ? reader.switch(s) : reader.write(s) }
+    steps.each { |s| s == :end ? reader.end_call : s.is_a?(Symbol) ? reader.switch(s) : reader.write(s) }
     reader.finish
     [out, reader.calls]
   end
 
   def test_answers_are_sorted_into_fields
-    out, calls = read(:reasoning_content, 'hm', :content, 'Look: ', :name, 'get', :arguments, '{"a"', ': 1}', :name, 'put', :arguments, '{}')
+    out, calls = read(:reasoning_content, 'hm', :content, 'Look: ', :name, 'get', :arguments, '{"a"', ': 1}', :end, :name, 'put', :arguments, '{}', :end)
     assert_equal [[:reasoning_content, 'hm'], [:content, 'Look: ']], out.first(2)
     assert_equal [['get', '{"a": 1}', 0], ['put', '{}', 1]], out.drop(2).map { |_, (c)| [c[:function][:name], c[:function][:arguments], c[:index]] }
     assert_equal 2, calls
   end
 
-  def test_an_unfinished_call_is_shown_as_text
-    assert_equal [[[:content, 'get{"a"']], 0], read(:name, 'get', :arguments, '{"a"')
+  def test_an_unfinished_call_is_not_shown
+    assert_equal [[], 0], read(:name, 'get', :arguments, '{"a"')
+  end
+
+  # Three calls of a real chat, without the quote that opens the script. The model preferred the token ": to ":" there.
+  BROKEN = JSON.parse(File.read(File.expand_path('fixtures/nemochonk_broken_calls.json', __dir__)))
+  EVALUATE = {'type' => 'object', 'properties' => {'script' => {'type' => 'string'}}, 'required' => ['script']}.freeze
+
+  def test_broken_calls_are_refused_at_the_missing_quote
+    assert_equal 3, BROKEN.size
+    BROKEN.each do |text|
+      start = NemoChonk::Arguments.for(EVALUATE)
+      assert start.after('{"script":')
+      assert_nil start.after('{"script":r')
+      assert_nil start.after(text)
+      assert_raises(JSON::ParserError) { JSON.parse(text) }
+      whole = text.sub('":', '":"')
+      assert start.after(whole).complete?
+      assert JSON.parse(whole)
+    end
+  end
+
+  # Likes the first of these lists' tokens best, and knows only what it has written since the prompt [90, 91].
+  class Chooser
+    attr_reader :written, :drafted
+    def initialize(&choices) = (@choices, @written, @drafted = choices, [], 0)
+    def reset = @written = []
+    def bytes_per_token = 1
+    def export_state = [[@written.pack('l*')]]
+    def import_state(_, state) = @written = state[0][0].unpack('l*')
+    def read(tokens) = (@written += tokens; @rows = [@written]; yield tokens if block_given?)
+    def check(tokens) = (@drafted += tokens.size - 1; @rows = tokens.each_index.map { |i| @written + tokens.first(i + 1) })
+    def accept(count) = @written = @rows[count - 1]
+    def candidates(row = 0) = @choices.call(@rows.fetch(row).drop(2)).each_with_index.map { |id, i| [id, 5.0 - i] }
+    def greedy(row = 0) = candidates(row)[0][0]
+  end
+
+  # Tokens: 0 ends, 3 [TOOL_CALLS], 4 [ARGS], other bytes themselves, and these.
+  PIECES = {300 => '":', 301 => '":"', 302 => '"}', 303 => 'return', 304 => 'run'}.freeze
+
+  def call_tools(model, tools: {'run' => EVALUATE}, limit: 2000, temperature: 0, draft: true, before: 2)
+    service = NemoChonk::Service.allocate
+    values = {model: model, session: NemoChonk::Session.new(model), think: 1, end_think: 2, call: 3, arguments: 4, end: 0, draft: draft,
+              specials: (0..4).map { |i| [i, "<#{i}>", 0] }, defaults: {temperature: 1.0}}
+    values.each { |k, v| service.instance_variable_set("@#{k}", v) }
+    prepared = NemoChonk::Service::Prepared.new([90, 91], NemoChonk::Sampling.new(temperature: temperature), true, nil, nil, false, tools)
+    vocab = NemoChonk::Base::Vocab
+    old = %i[piece eog?].to_h { |name| [name, vocab.method(name)] }
+    vocab.define_singleton_method(:piece) { |_, id| (PIECES[id] || id.chr).b }
+    vocab.define_singleton_method(:eog?) { |_, id| id.zero? }
+    out = []
+    service.define_singleton_method(:warn) { |*| nil }
+    finish = service.complete(prepared, Citri::OpenAI::Request.new(chat: true, seed: 1, stops: [], reuse: true), limit, Citri::OpenAI::Timings.new) { |k, v| out << [k, v] }
+    [finish, out]
+  ensure
+    old&.each { |name, method| vocab.define_singleton_method(name, method) }
+  end
+
+  # Writes `text` as arguments, but like the real model prefers ": and the bare word at the quote.
+  def slips(text)
+    body = text.delete_prefix('{"script')
+    whole = [3, 304, 4, *'{"script'.bytes, 301, *body.sub(/\A":"?/, '').bytes, 0]
+    Chooser.new do |written|
+      at = written.size
+      quote = written.include?(300) # it took the other token, and needs the quote as one of its own
+      expected = quote ? [*whole.first(11), 300, 34, *whole.drop(12)] : whole
+      next [300, 301, 65] if at == 11
+      next [303, 114, 34] if at == 12 && quote
+      [expected[at] || 0, 0, 65]
+    end
+  end
+
+  def test_the_three_broken_calls_come_out_right
+    BROKEN.each do |text|
+      right = JSON.parse(text.sub('":', '":"'))
+      [true, false].each do |draft|
+        model = slips(text)
+        finish, out = call_tools(model, draft: draft)
+        assert_equal 'tool_calls', finish
+        assert_equal [:tool_calls], out.map(&:first)
+        assert_equal ['run', right], [out[0][1][0][:function][:name], JSON.parse(out[0][1][0][:function][:arguments])]
+      end
+    end
+  end
+
+  def test_only_tools_that_exist_are_called_and_nothing_follows_a_call
+    # x is no tool, script is required, and a call that breaks off is not finished by a guess.
+    choices = [[3], [120, 304], [0, 4], [120, 123], [125, 34], *'script'.bytes.map { |b| [303, b] }, [34], [58], [303, 34], [97], [0, 34], [65, 125]]
+    finish, out = call_tools(Chooser.new { |w| choices.fetch(w.size, [0]) })
+    assert_equal ['tool_calls', '{"script":"a"}'], [finish, out[0][1][0][:function][:arguments]]
+    assert_raises(Citri::OpenAI::AnswerFailed) { call_tools(Chooser.new { |w| w.size < 12 ? choices[w.size] : [0] }) }
+    done = [3, 304, 4, *'{"script":"a"}'.bytes]
+    finish, out = call_tools(Chooser.new { |w| w.size < done.size ? [done[w.size]] : [65, 0] })
+    assert_equal ['tool_calls', 1], [finish, out.size]
+    assert_equal ['stop', [[:content, 'A']]], call_tools(Chooser.new { |w| w.empty? ? [3, 65] : [0] }, tools: {}) # no tools, no call
+    assert_equal ['stop', []], call_tools(Chooser.new { |_| [3] }, tools: {})
+  end
+
+  # The rule makes this nearly impossible, so the calls are made unusable here.
+  def test_an_unusable_call_is_written_again_twice_at_most
+    done = [65, 3, 304, 4, *'{"script":"a"}'.bytes, 0]
+    original = NemoChonk::Chat.method(:call)
+    [1, 2, 3].each do |bad|
+      tries = 0
+      NemoChonk::Chat.define_singleton_method(:call) { |*args| (tries += 1) > bad ? original.call(*args) : nil }
+      out = []
+      run = -> { call_tools(Chooser.new { |w| [done.fetch(w.size)] }) }
+      if bad > 2
+        error = assert_raises(Citri::OpenAI::AnswerFailed, &run)
+        assert_match(/tool.*cannot be run/, error.message)
+      else
+        finish, out = run.call
+        assert_equal ['tool_calls', [:content, :tool_calls]], [finish, out.map(&:first)]
+        assert_equal '{"script":"a"}', out[1][1][0][:function][:arguments]
+      end
+      assert_equal [bad + 1, 3].min, tries
+    end
+  ensure
+    NemoChonk::Chat.define_singleton_method(:call, original)
+  end
+
+  def test_arguments_follow_the_schema
+    types = {'n' => {'type' => 'integer'}, 'x' => {'type' => %w[number null]}, 'mode' => {'enum' => ['fast', 'slow', 3]}, 'on' => {'type' => 'boolean'},
+             'list' => {'type' => 'array', 'items' => {'$ref' => '#/$defs/item'}}, 'any' => {}, 'one' => {'anyOf' => [{'type' => 'string'}, {'type' => 'object', 'properties' => {}}]}}
+    schema = {'type' => 'object', 'properties' => types, 'required' => ['n'],
+              '$defs' => {'item' => {'type' => 'object', 'properties' => {'é"' => {'const' => 'c'}}, 'required' => ['é"'], 'additionalProperties' => false}}}
+    good = ['{"n":0}', '{ "n" : -12 , "x":1.5e+3}', '{"x":null,"n":1}', '{"mode":"slow","n":1}', '{"mode":3,"n":1}', '{"on":false,"n":7}', '{"n":1,"list":[]}',
+            '{"n":1,"list":[{"é\\"":"c"}, {"é\\"": "c"}]}', '{"n":1,"any":[1,{"a":[true,"\\u00e9\\n"]}]}', '{"n":1,"one":"s"}', '{"n":1,"one":{"k":"v"}}']
+    bad = ['{}', '{"x":1}', '{"n":1.5}', '{"n":01}', '{"n":"1"}', '{"n":1,"n":2}', '{"n":1,"mode":"fine"}', '{"n":1,"new":1}', '{"n":1,"on":0}', '{"n":1,}', '[1]', '{"n":1,"list":[{}]}',
+           '{"n":1,"list":[1]}', "{\"n\":1,\"any\":\"a\nb\"}", '{"n":1,"any":"\\x"}', '{"n":1,"one":5}', "{#{' ' * 30}\"n\":1}"]
+    good.each { |text| assert NemoChonk::Arguments.for(schema).after(text)&.complete?, text }
+    good.each { |text| assert JSON.parse(text) }
+    bad.each { |text| refute NemoChonk::Arguments.for(schema).after(text)&.complete?, text }
+  end
+
+  def test_long_scripts_with_quotes_backslashes_and_line_breaks
+    rng = Random.new(5)
+    parts = ['"', '\\', "\n", "\t", "'", '`${q}`', '/\\d+"/g', '}', '{', '//', 'é', '😀', 'return ', '<b class="x">', "\u0001"]
+    200.times do |i|
+      script = Array.new(i * 5) { parts.sample(random: rng) }.join
+      [JSON.generate('script' => script), JSON.pretty_generate('script' => script), JSON.generate({'script' => script}, ascii_only: true)].each do |text|
+        assert NemoChonk::Arguments.for(EVALUATE).after(text).complete?
+        pieces = text.b.scan(/.{1,7}/mn) # tokens may end inside a letter
+        assert pieces.reduce(NemoChonk::Arguments.for(EVALUATE)) { |state, piece| state.after(piece) }.complete?
+        refute NemoChonk::Arguments.for(EVALUATE).after(text.sub(/"(?=[^"]*\z)/, ''))&.complete?
+      end
+    end
   end
 
   def test_sampling_order_and_limits

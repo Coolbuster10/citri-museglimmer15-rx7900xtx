@@ -31,6 +31,9 @@ module Citri
           end
         end
 
+        # The schemas of the tools' arguments by name.
+        def schemas = @tools.to_h { |tool| tool['function'].values_at('name', 'parameters') }
+
         # Whether the message to continue ends while the model was still thinking.
         def thinking?
           return false unless @resume

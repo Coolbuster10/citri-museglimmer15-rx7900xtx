@@ -1,0 +1,5 @@
+[
+ "{\"script\":return [...document.querySelectorAll('.ps2-sq')].filter(s=>s.className.includes('grab')||s.className.includes('select')||s.className.includes('target')).map(s=>({sq:s.dataset.sq,cls:s.className}));\"}",
+ "{\"script\":return [...document.querySelectorAll('.ps2-sq')].filter(s=>/grab|select|target|valid/.test(s.className)).map(s=>({sq:s.dataset.sq,cls:s.className}));\"}",
+ "{\"script\":return ['b5','c6'].map(q=>{const s=document.querySelector(`[data-sq=\\\"${q}\\\"]`);return {sq:q,rect:s.getBoundingClientRect().toJSON()}});\"}"
+]
