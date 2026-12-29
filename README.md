@@ -40,7 +40,7 @@ The main options are:
 - `--cache-size MIB`: main memory for the other sessions (default 4,096).
 - `--draft FILE`, `--mmproj FILE`: use a local drafter or vision projector.
 - `--disable-draft`, `--disable-vision`: run without speculative decoding or image input.
-- `--enable-tolerant-tool-calls`: also accept function calls that differ from the template's format, if they sometimes come back as text.
+- `--enable-tolerant-tool-calls`: rescue broken function calls where possible, if they sometimes come back as text.
 
 `citri --engine MuseGlimmer15/RX7900XTX --help` lists all options.
 

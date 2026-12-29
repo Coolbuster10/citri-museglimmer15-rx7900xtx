@@ -29,7 +29,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--min-p P' => 'Minimum probability relative to the most likely token (default 0)',
       '--presence-penalty N' => 'Presence penalty for recent tokens (default 0)',
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
-      '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
+      '--enable-tolerant-tool-calls' => 'Rescue broken function calls where possible (default: return them as text)',
       '--parallel N' => 'Requests that take turns; more wait (default 1)',
       '--gpu-sessions N' => 'Sessions kept in GPU memory (default: as many as fit beside the image encoder)',
       '--cache-sessions N' => 'Deprecated, has no effect: --cache-size alone limits the prompt cache',
