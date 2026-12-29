@@ -177,7 +177,7 @@ class MuseChatTest < Minitest::Test
     test = self
     cache.define_singleton_method(:known_tokens) { |text| test.instance_variable_set(:@prompt, text); [[], 0] }
     server.instance_variable_set(:@cache, cache)
-    env = Rack::MockRequest.env_for('/v1/chat/completions', method: 'POST', 'CONTENT_TYPE' => 'application/json',
+    env = Rack::MockRequest.env_for('/v1/chat/completions', method: 'POST', 'CONTENT_TYPE' => 'application/json', 'rack.errors' => $stderr,
                                     input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools, **request))
     _, _, body = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:tokens, [11, 12]) do
       Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.stub(:piece, ->(_, i) { PIECES[i] || pieces.fetch(i) }) { server.call(env) }
@@ -290,7 +290,7 @@ class MuseChatTest < Minitest::Test
     end
     # The form of issue #26: the function's name in a parameter's tag.
     body = %(<atem:parameter name="invoke">get_weather</atem:parameter>\n<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>)
-    line = "citri: unreadable call to get_weather, returned as text: #{body.inspect}"
+    line = "unreadable call to get_weather, returned as text: #{body.inspect}"
     assert_equal ["#{line} (--enable-tolerant-tool-calls can rescue some broken calls)\n"], log.('get_weather', body)
     assert_equal ["#{line}\n"], log.('get_weather', body, tolerant: true)
     assert_empty log.('get_weather', block(invoke))

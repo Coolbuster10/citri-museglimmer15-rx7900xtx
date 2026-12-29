@@ -211,9 +211,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       available = Compute.vram_available(@gpu_index)
       return if available >= bytes
       unless @region && !@released && available + @region.bytes >= bytes
-        message = "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
-        warn "error: refusing an image: #{message}"
-        raise ArgumentError, message
+        raise ArgumentError, "GPU memory is full: an image needs #{bytes / 2**20} MiB and #{available / 2**20} MiB are free"
       end
       warn 'moving the drafter out of GPU memory for the image encoder'
       @drafter.evict
