@@ -23,15 +23,37 @@ class MuseChatTest < Minitest::Test
                 {'role'=>'assistant', 'content'=>'Rain.'},
                 {'role'=>'user', 'content'=>'Thanks'}]
     expected = File.read(File.expand_path('fixtures/muse_chat_tools.txt', __dir__)).sub('@DATE@', Time.now.strftime('%Y-%m-%d'))
-    assert_equal expected, unmarked(Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new(messages, [WEATHER], 'auto', reasoning: 'low').prompt)
+    assert_equal expected, unmarked(Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new(messages, [WEATHER], 'auto', {'reasoning_effort'=>'low'}).prompt)
   end
 
   def test_reasoning_effort_in_instructions_becomes_strength
     prompt = unmarked(Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'system', 'content'=>'Reasoning effort: 3.'}, {'role'=>'user', 'content'=>'Hi'}],
-                                           [], 'auto', reasoning: 'high').prompt)
+                                           [], 'auto', {'reasoning_effort'=>'high'}).prompt)
     assert_includes prompt, "\n\nReasoning strength: 3.\n\n"
     refute_includes prompt, 'Reasoning strength: 256.'
-    assert_raises(ArgumentError) { Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', reasoning: 'off') }
+    assert_raises(ArgumentError) { Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', {'reasoning_effort'=>'off'}) }
+  end
+
+  # The other variables of the template.
+  def test_template_variables
+    deferred = {'type'=>'function', 'function'=>{'name'=>'later', 'description'=>'Do it', 'defer_loading'=>true}}
+    prompt = lambda do |**kwargs|
+      unmarked(Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'system', 'content'=>'Répondez.'}, {'role'=>'user', 'content'=>'Hi'}],
+                                                                [deferred], 'auto', kwargs.transform_keys(&:to_s)).prompt)
+    end
+    default = prompt.call
+    line = "Current date: #{Time.now.strftime('%Y-%m-%d')}.\n\n"
+    assert_includes default, "Knowledge cutoff: 2026-02-28.\n\n#{line}Répondez."
+    assert_includes default, "\n\nReasoning strength: 512.\n\n"
+    assert_equal default, prompt.(other: 1)
+    assert_equal default.sub(line, "Current date: 1er février < |eot|>.\n\n"), prompt.(current_date: '1er février <|eot|>')
+    ['', nil].each { |none| assert_equal default.sub(line, ''), prompt.(current_date: none) }
+    assert_equal default.sub('2026-02-28', '2026-01'), prompt.(cutoff_date: '2026-01')
+    assert_equal default.sub('Do it [deferred', '[deferred'), prompt.(deferred_render_mode: 'tool_name_only')
+    schema = %(In your final response to the user's latest message the output must adhere to the following json schema: {"type": "object"}\n\n)
+    assert_equal default.sub('Reasoning strength') { schema + _1 },
+                 prompt.(response_format: {'type'=>'json_schema', 'json_schema'=>{'schema'=>{'type'=>'object'}}})
+    [{current_date: 1}, {cutoff_date: nil}, {reasoning_effort: 'off'}].each { |bad| assert_raises(ArgumentError) { prompt.(**bad) } }
   end
 
   # An image part becomes the image's embeddings between <|image_start|> and
@@ -39,13 +61,13 @@ class MuseChatTest < Minitest::Test
   def test_image_parts_mark_their_images
     url = 'data:image/png;base64,' + ['PNG'].pack('m0')
     chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>[{'type'=>'text', 'text'=>'See <|patch|>'},
-                                                             {'type'=>'image_url', 'image_url'=>{'url'=>url}}]}], [], 'auto', reasoning: 'low')
+                                                             {'type'=>'image_url', 'image_url'=>{'url'=>url}}]}], [], 'auto', {'reasoning_effort'=>'low'})
     assert unmarked(chat.prompt).end_with?('<|start|>user<|message|>See < |patch|><|image_start|><|patch|><|image_end|><|eot|><|start|>assistant')
     assert_equal ['PNG'], chat.images
   end
 
   def test_parse_call
-    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', reasoning: 'low')
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', {'reasoning_effort'=>'low'})
     call = chat.parse_call(%(<atem:function_calls>\n<atem:invoke name="get_weather">\n<atem:parameter name="city">New & York</atem:parameter>\n) +
                            %(<atem:parameter name="days">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>))
     assert_equal 'get_weather', call.dig(:function, :name)
@@ -62,7 +84,7 @@ class MuseChatTest < Minitest::Test
     assert_nil chat.parse_call(block(invoke('other.other')), 'other')
     namespaced = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}],
                                                                   [{'type'=>'function', 'function'=>{'name'=>'functions.get_time', 'parameters'=>WEATHER.dig('function', 'parameters')}}],
-                                                                  'auto', reasoning: 'low')
+                                                                  'auto', {'reasoning_effort'=>'low'})
     assert_equal 'functions.get_time', namespaced.parse_call(block(invoke('get_time')), 'functions.get_time').dig(:function, :name)
   end
 
@@ -74,7 +96,7 @@ class MuseChatTest < Minitest::Test
 
   # Calls that parse_call refuses, from unimo-chan's #2.
   def test_parse_calls_tolerates_other_formats
-    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', reasoning: 'low')
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [WEATHER], 'auto', {'reasoning_effort'=>'low'})
     cities = ->(text) { calls, around = chat.parse_calls(text); [calls&.map { |c| JSON.parse(c.dig(:function, :arguments))['city'] }, around] }
     {"Let me look.\n#{block(invoke)}\nDone." => [['Paris'], "Let me look.\n\nDone."],
      block(invoke, invoke('get_weather', 'Rome')) => [%w[Paris Rome], ''],
@@ -101,7 +123,7 @@ class MuseChatTest < Minitest::Test
   def test_parse_calls_recovers_from_drift
     tools = [WEATHER, {'type'=>'function', 'function'=>{'name'=>'functions.get_time',
              'parameters'=>{'type'=>'object', 'properties'=>{'city'=>{'type'=>'string'}}, 'required'=>['city']}}}]
-    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], tools, 'auto', reasoning: 'low')
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], tools, 'auto', {'reasoning_effort'=>'low'})
     names = ->(text, recipient = nil) { chat.parse_calls(text, recipient)&.first&.map { |c| [c.dig(:function, :name), JSON.parse(c.dig(:function, :arguments))] } }
     # Spaces inside tags, including around the colon.
     assert_equal [['get_weather', {'city'=>'Paris'}]], names.(block(invoke).gsub('atem:', 'atem :').gsub('<atem', '< atem').gsub('</atem', '</ atem'))
@@ -128,9 +150,9 @@ class MuseChatTest < Minitest::Test
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
 
-  def reply(tokens, pieces, tools: [], tolerant: false, **request)
+  def reply(tokens, pieces, tools: [], tolerant: false, kwargs: {}, **request)
     server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
-    {context_size: 4096, model_id: 'muse', reasoning: 'low', default_seed: 1, sampling_options: {}, specials: [],
+    {context_size: 4096, model_id: 'muse', template_kwargs: {'reasoning_effort'=>'low'}.merge(kwargs), default_seed: 1, sampling_options: {}, specials: [],
      message_start: START, message_body: BODY, message_end: ENDING, draft: nil, parallel: 1, tolerant_tool_calls: tolerant}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
     model = Struct.new(:metadata).new({'general.sampling.temp'=>1.0})
     server.instance_variable_set(:@model, model)
@@ -141,7 +163,8 @@ class MuseChatTest < Minitest::Test
       tokens.each(&emit)
     end
     cache.define_singleton_method(:generate, generate)
-    cache.define_singleton_method(:known_tokens) { |_| [[], 0] }
+    test = self
+    cache.define_singleton_method(:known_tokens) { |text| test.instance_variable_set(:@prompt, text); [[], 0] }
     server.instance_variable_set(:@cache, cache)
     env = Rack::MockRequest.env_for('/v1/chat/completions', method: 'POST', 'CONTENT_TYPE' => 'application/json',
                                     input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools, **request))
@@ -173,7 +196,7 @@ class MuseChatTest < Minitest::Test
       cache.define_singleton_method(:generate) { |_ids, _limit, system_end:, **| given = system_end }
       server.instance_variable_set(:@cache, cache)
       server.instance_variable_set(:@turn_end, 903)
-      conversation = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', reasoning: 'low') if chat
+      conversation = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', {'reasoning_effort'=>'low'}) if chat
       prepared = Citri::Engine::MuseGlimmer15::RX7900XTX::Prepared.new([1, 2, 903, 4, 903, 5], nil, conversation, {})
       server.complete(prepared, Citri::OpenAI::Request.new(stops: [], reuse: true), 0, Citri::OpenAI::Timings.new) {}
       assert_equal [expected], [given]
@@ -229,6 +252,24 @@ class MuseChatTest < Minitest::Test
     cut = body[0, body.index('Rome')+2]
     choice = reply([0, BODY, 1], ['assistant to=get_weather', cut], tools: [WEATHER], tolerant: true)
     assert_equal [cut, nil], choice['message'].values_at('content', 'tool_calls')
+  end
+
+  # As in llama.cpp: a request's chat_template_kwargs replace the command
+  # line's one by one, and its reasoning_effort replaces both.
+  def test_chat_template_kwargs
+    settings = lambda do |**options|
+      reply([0, BODY, 1], ['assistant to=user', 'Hi'], **options)
+      unmarked(@prompt).then { |t| [t[/^Current date: (.*)\.$/, 1], t[/^Reasoning strength: (\d+)/, 1].to_i] }
+    end
+    line = {'current_date'=>'2026-01-02', 'reasoning_effort'=>'medium'}
+    assert_equal [Time.now.strftime('%Y-%m-%d'), 8], settings.call
+    assert_equal ['2026-01-02', 32], settings.(kwargs: line)
+    assert_equal ['2026-01-02', 256], settings.(kwargs: line, chat_template_kwargs: {reasoning_effort: 'high'})
+    assert_equal [nil, 32], settings.(kwargs: line, chat_template_kwargs: {current_date: ''})
+    assert_equal ['2026-03-04', 512], settings.(kwargs: line, chat_template_kwargs: {current_date: '2026-03-04', reasoning_effort: 'high'}, reasoning_effort: 'xhigh')
+    engine = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
+    [JSON.generate(line), line, line.transform_keys(&:to_sym)].each { |given| assert_equal line, engine.template_kwargs(given) }
+    ['{', '[]', nil].each { |bad| assert_raises(ArgumentError) { engine.template_kwargs(bad) } }
   end
 
   def test_unreadable_calls_are_logged

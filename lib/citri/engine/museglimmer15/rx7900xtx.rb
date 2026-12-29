@@ -22,6 +22,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--max-output-tokens N' => 'Output token cap (default remaining context)',
       '--seed N' => 'Sampling seed (default random per request)',
       '--reasoning LEVEL' => "Reasoning strength: #{MuseSampling::EFFORTS.join(', ')} (default #{MuseSampling::DEFAULT_EFFORT})",
+      '--chat-template-kwargs JSON' => 'Variables of the chat template, which requests can override, e.g. \'{"current_date":""}\' for no date',
       '--temperature N' => 'Sampling temperature (default from the GGUF, 1.0; 0 for greedy)',
       '--reasoning-temperature N' => 'Temperature of messages to self (defaults to --temperature)',
       '--top-p P' => 'Nucleus probability (default from the GGUF, 0.95)',
@@ -45,7 +46,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # share_drafter: true makes the drafter share GPU memory with prefill even
   # when everything fits (for tests).
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
-                 reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
+                 reasoning: MuseSampling::DEFAULT_EFFORT, chat_template_kwargs: {}, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, gpu_sessions: nil, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
                  tolerant_tool_calls: false, recode: nil, share_drafter: false)
     explicit = !context_size.nil?
@@ -63,6 +64,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     unless MuseSampling::EFFORTS.include?(reasoning)
       raise ArgumentError, "Muse Glimmer reasoning must be one of #{MuseSampling::EFFORTS.join(', ')}"
     end
+    @template_kwargs = {'reasoning_effort' => reasoning}.merge(template_kwargs(chat_template_kwargs))
+    MuseChat.template_kwargs(@template_kwargs) # Refuses bad values before the model loads.
     @max_output_tokens = integer('max-output-tokens', max_output_tokens) if max_output_tokens
     raise ArgumentError, 'max-output-tokens must be positive' if @max_output_tokens && !@max_output_tokens.positive?
     @default_seed = integer('seed', seed) if seed
@@ -79,7 +82,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                          presence_penalty: presence_penalty, repetition_penalty: repetition_penalty}
                         .compact.transform_values { |v| Float(v) }
     @sampling_options[:top_k] = integer('top-k', top_k) if top_k
-    @reasoning = reasoning
     @model = GGUF.new(model, recode: recode)
     raise ArgumentError, 'expected a muse-glimmer checkpoint' unless @model.metadata['general.architecture'] == 'muse-glimmer'
     maximum = @model.metadata.fetch('muse-glimmer.context_length')
@@ -164,7 +166,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      modalities: {vision: !!@images, audio: false, video: false},
      chat_template: @model.metadata['tokenizer.chat_template'],
      chat_template_caps: {reasoning_effort_levels: MuseSampling::EFFORTS},
-     default_generation_settings: {n_ctx: @context_size, params: {reasoning_effort: @reasoning, seed: @default_seed || -1,
+     default_generation_settings: {n_ctx: @context_size, params: {reasoning_effort: @template_kwargs['reasoning_effort'], seed: @default_seed || -1,
        n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
        top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
        presence_penalty: @defaults.presence_penalty, repeat_penalty: @defaults.repetition_penalty}}}
@@ -177,18 +179,27 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prompt_tokens = ids.size
   end
 
+  # --chat-template-kwargs: JSON, or a hash from Ruby callers.
+  def template_kwargs(value)
+    value = JSON.parse(value) if value.is_a?(String)
+    raise ArgumentError, 'chat-template-kwargs must be a JSON object' unless value.is_a?(Hash)
+    value.transform_keys(&:to_s)
+  rescue JSON::ParserError
+    raise ArgumentError, 'chat-template-kwargs must be a JSON object'
+  end
+
   def prepare(request)
     data = request.data
     if request.chat
+      # As in llama.cpp, a request's variables replace the command line's one
+      # by one, and its reasoning_effort field replaces both.
       kwargs = data.fetch('chat_template_kwargs', {})
       raise ArgumentError, 'expected a chat_template_kwargs object' unless kwargs.is_a?(Hash)
-      # The Muse template reads reasoning_effort and ignores enable_thinking.
-      effort = @reasoning
-      effort = kwargs['reasoning_effort'] if kwargs['reasoning_effort']
-      effort = data['reasoning_effort'] if data['reasoning_effort']
+      kwargs = @template_kwargs.merge(kwargs)
+      kwargs['reasoning_effort'] = data['reasoning_effort'] if data['reasoning_effort']
     end
     sampling = MuseSampling.new(model: @model, draft: @draft, **@sampling_options.merge(request.sampling))
-    conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), reasoning: effort) if request.chat
+    conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), kwargs) if request.chat
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
     return Prepared.new(Vocab.tokens(@vocab, text), sampling, nil, {}) unless request.chat

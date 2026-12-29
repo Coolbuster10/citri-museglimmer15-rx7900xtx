@@ -18,12 +18,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     attr_reader :tools, :images
 
-    def initialize(messages, tools, choice, reasoning:)
+    # The variables that the template reads besides the request's messages and
+    # tools, with its defaults for those not given. Other names have no effect.
+    def self.template_kwargs(given)
+      kwargs = {'cutoff_date' => MuseSampling::CUTOFF_DATE, 'current_date' => Time.now.strftime('%Y-%m-%d'),
+                'deferred_render_mode' => 'tool_name_and_description', 'response_format' => nil}.merge(given)
+      kwargs['reasoning_effort'] ||= MuseSampling::DEFAULT_EFFORT
+      unless MuseSampling::EFFORTS.include?(kwargs['reasoning_effort'])
+        raise ArgumentError, "reasoning_effort must be one of #{MuseSampling::EFFORTS.join(', ')}"
+      end
+      raise ArgumentError, 'cutoff_date must be a string' unless kwargs['cutoff_date'].is_a?(String)
+      raise ArgumentError, 'current_date must be a string or null' unless kwargs['current_date'].nil? || kwargs['current_date'].is_a?(String)
+      kwargs
+    end
+
+    def initialize(messages, tools, choice, kwargs = {})
       raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
       raise ArgumentError, 'tool_choice must be auto or none' unless %w[auto none].include?(choice)
       raise ArgumentError, 'tools must be an array' unless tools.is_a?(Array)
-      raise ArgumentError, "reasoning_effort must be one of #{MuseSampling::EFFORTS.join(', ')}" unless MuseSampling::EFFORTS.include?(reasoning)
-      @messages, @reasoning = messages, reasoning
+      @messages, @kwargs = messages, MuseChat.template_kwargs(kwargs)
       @tools = choice == 'none' ? [] : tools
       @schemas = @tools.to_h do |tool|
         f = tool['function'] if tool.is_a?(Hash) && tool['type'] == 'function'
@@ -47,11 +60,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         messages = messages.drop(1)
       end
       parts = [+'You are an open source large language model trained by Meta Superintelligence Labs',
-               "Knowledge cutoff: #{MuseSampling::CUTOFF_DATE}.", "Current date: #{Time.now.strftime('%Y-%m-%d')}."]
+               "Knowledge cutoff: #{escape(@kwargs['cutoff_date']).b}."]
+      date = @kwargs['current_date']
+      parts << "Current date: #{escape(date).b}." unless date.nil? || date.empty?
       parts << instructions if instructions && !instructions.empty?
       parts << tool_definitions unless @tools.empty?
+      format = @kwargs['response_format']
+      if format.is_a?(Hash) && format['type'] == 'json_schema' && format['json_schema'].is_a?(Hash) && format['json_schema']['schema'].is_a?(Hash)
+        parts << "In your final response to the user's latest message the output must adhere to the following json schema: " +
+                 mark(escape(MuseChat.dumps(format['json_schema']['schema'])))
+      end
       unless instructions && unmarked(instructions).downcase.include?('reasoning strength:')
-        parts << "Reasoning strength: #{MuseSampling::STRENGTHS.fetch(@reasoning)}."
+        parts << "Reasoning strength: #{MuseSampling::STRENGTHS.fetch(@kwargs['reasoning_effort'])}."
       end
       parts << recipients
       text = +"<|start|>system<|message|>#{parts.join("\n\n")}<|eot|>"
@@ -278,7 +298,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def function_line(f)
       desc = f['description'].is_a?(String) ? f['description'] : ''
       if f['defer_loading']
-        desc = "#{desc} [deferred: use tool_search to load full schema]"
+        desc = "#{"#{desc} " unless @kwargs['deferred_render_mode'] == 'tool_name_only'}[deferred: use tool_search to load full schema]"
         return "\n{\"name\": #{mark(escape(JSON.generate(f['name'])))}, \"description\": #{mark(escape(JSON.generate(desc)))}, \"defer_loading\": true}"
       end
       p = f['parameters'] || {}
