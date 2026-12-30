@@ -14,13 +14,15 @@ module Citri
         OPEN = "\xFF".b.freeze
         CLOSE = "\xFE".b.freeze
 
-        def initialize(messages, tools: [], tool_choice: 'auto', effort: nil, resume: false)
+        # shown: the tools that the prompt describes, if not all that may be called.
+        def initialize(messages, tools: [], tool_choice: 'auto', effort: nil, resume: false, shown: nil)
           raise ArgumentError, 'messages must be a nonempty array' unless messages.is_a?(Array) && !messages.empty?
-          raise ArgumentError, 'tool_choice must be auto or none' unless ['auto', 'none', nil].include?(tool_choice)
+          raise ArgumentError, 'tool_choice must be auto or none, a tool call cannot be forced' unless ['auto', 'none', nil].include?(tool_choice)
           raise ArgumentError, 'tools must be an array' unless tools.nil? || tools.is_a?(Array)
           @effort = effort || 'high'
           raise ArgumentError, "reasoning_effort must be one of #{EFFORTS.join(', ')}" unless EFFORTS.include?(@effort)
           @tools = tool_choice == 'none' ? [] : (tools || []).map { |tool| specification(tool) }
+          @shown = shown.is_a?(Array) && !@tools.empty? ? shown.map { |tool| specification(tool) } : @tools
           @messages = messages.each do |m|
             raise ArgumentError, 'invalid chat message' unless m.is_a?(Hash) && ROLES.include?(m['role'])
           end
@@ -116,7 +118,7 @@ module Citri
         end
 
         def settings
-          tools = @tools.empty? ? '' : "[AVAILABLE_TOOLS]#{mark(Chat.json(@tools))}[/AVAILABLE_TOOLS]".b
+          tools = @shown.empty? ? '' : "[AVAILABLE_TOOLS]#{mark(Chat.json(@shown))}[/AVAILABLE_TOOLS]".b
           (+tools).b << "[MODEL_SETTINGS]#{Chat.json({'reasoning_effort' => @effort})}[/MODEL_SETTINGS]"
         end
 

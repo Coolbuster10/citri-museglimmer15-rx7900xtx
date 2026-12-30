@@ -74,7 +74,7 @@ module Citri
         def prepare(request)
           data = request.data
           options = request.sampling.dup
-          options.delete(:reasoning_temperature)
+          OpenAI.note_once('reasoning_temperature is not supported and ignored') if options.delete(:reasoning_temperature)
           sampling = Sampling.new(**@defaults, **options)
           unless request.chat
             text = data['prompt']
@@ -181,8 +181,20 @@ module Citri
           data = request.data
           settings = data.fetch('chat_template_kwargs', nil) || {}
           raise ArgumentError, 'expected a chat_template_kwargs object' unless settings.is_a?(Hash)
-          Chat.new(data['messages'], tools: data['tools'], tool_choice: data['tool_choice'], resume: data['continue_final_message'],
-                   effort: data['reasoning_effort'] || settings['reasoning_effort'] || @reasoning)
+          settings = settings.compact
+          # The model's template keeps earlier thoughts whatever preserve_thinking says.
+          (settings.keys - %w[reasoning_effort preserve_thinking tools]).each { |name| OpenAI.note_once("chat_template_kwargs #{name.inspect} is not supported and ignored") }
+          Chat.new(data['messages'], tools: data['tools'], tool_choice: data['tool_choice'], resume: data['continue_final_message'], shown: settings['tools'],
+                   effort: effort(data['reasoning_effort'] || settings['reasoning_effort']))
+        end
+
+        NEAREST_EFFORT = {'none' => 'low', 'off' => 'low', 'minimal' => 'low', 'medium' => 'high', 'xhigh' => 'max'}.freeze
+
+        def effort(asked)
+          return asked || @reasoning if asked.nil? || Chat::EFFORTS.include?(asked)
+          level = NEAREST_EFFORT.fetch(asked, @reasoning)
+          OpenAI.note_once("reasoning_effort #{asked.inspect} is not possible, #{level || 'the default'} is used")
+          level
         end
 
         UNUSABLE = 'The model tried to use a tool, but wrote a call that cannot be run, three times in a row. Nothing was run. Ask it to try again.'.freeze

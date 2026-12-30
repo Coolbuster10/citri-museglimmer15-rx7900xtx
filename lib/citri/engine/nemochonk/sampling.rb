@@ -2,19 +2,19 @@ module Citri
   module Engine
     module NemoChonk
       # Draws a token from the likeliest ones, in llama.cpp's order: penalties, top-k, top-p,
-      # min-p, temperature.
+      # min-p, temperature. Takes every number that llama.cpp takes. A top-k of 0 or below sets no limit
+      # besides the candidates that the GPU returns.
       class Sampling
         PENALTY_WINDOW = 64
         attr_reader :temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
         def initialize(temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0, repetition_penalty: 1.0)
-          @temperature, @top_k, @top_p, @min_p = Float(temperature), Integer(top_k), Float(top_p), Float(min_p)
-          @presence_penalty, @repetition_penalty = Float(presence_penalty), Float(repetition_penalty)
-          raise ArgumentError, 'temperature must be finite and nonnegative' unless @temperature.finite? && @temperature >= 0
-          raise ArgumentError, 'top_p must be between 0 and 1' unless @top_p.between?(0, 1)
-          raise ArgumentError, 'min_p must be between 0 and 1' unless @min_p.between?(0, 1)
-          raise ArgumentError, 'presence_penalty must be finite' unless @presence_penalty.finite?
-          raise ArgumentError, 'repetition_penalty must be finite and positive' unless @repetition_penalty.finite? && @repetition_penalty.positive?
+          @temperature = nearest('temperature', temperature) { |v| [v, 0.0].max }
+          @top_k = Integer(top_k)
+          @top_p = nearest('top_p', top_p) { |v| v.clamp(0.0, 1.0) }
+          @min_p = nearest('min_p', min_p) { |v| v.clamp(0.0, 1.0) }
+          @presence_penalty = nearest('presence_penalty', presence_penalty) { |v| v }
+          @repetition_penalty = nearest('repetition_penalty', repetition_penalty) { |v| v.positive? ? v : 1.0 }
         end
 
         def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
@@ -40,6 +40,14 @@ module Citri
         end
 
         private
+
+        def nearest(name, value)
+          value = Float(value)
+          raise ArgumentError, "#{name} must be a finite number" unless value.finite?
+          near = yield(value)
+          OpenAI.note_once("#{name} #{value} is not possible, #{near} is used") unless near == value
+          near
+        end
 
         def penalize(candidates, recent)
           seen = recent.last(PENALTY_WINDOW).to_h { |id| [id, true] }
