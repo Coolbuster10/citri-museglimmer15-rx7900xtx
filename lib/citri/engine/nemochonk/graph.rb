@@ -114,6 +114,16 @@ module Citri
         end
 
         def bytes = @words * 4
+
+        # Reads the start of each matrix that the file stores as F32. Loading checks all of it.
+        def check_halves(io)
+          @stored.each_value do |_, t, mode|
+            next unless mode == :half
+            data = io.pread([4 * t.dims.reduce(:*), 65_536].min, t.offset)
+            raise ArgumentError, "#{t.name} is F32 with more precision than BF16" unless data.unpack('S<*').each_slice(2).all? { |low, _| low.zero? }
+          end
+        end
+
         def streams = @work[:streams, 3 * @width]
         def embedding = @work[:embedding, @width / 2]
 

@@ -208,5 +208,6 @@ void Init_citri_museglimmer15_rx7900xtx(void) {
     citri_init_compute(citri);
     citri_init_weights(citri);
     citri_init_vocab(citri);
+    citri_init_template(citri);
     citri_init_vision(citri);
 }

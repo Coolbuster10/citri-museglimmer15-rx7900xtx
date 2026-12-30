@@ -10,7 +10,7 @@ Gem.paths = {'GEM_PATH' => [gems, *Gem.path].join(':')} if File.directory?(gems)
 $LOAD_PATH.unshift(File.join(root, 'lib'), core)
 
 Warning[:experimental] = false # IO::Buffer
-host, port, keys, options = '127.0.0.1', 8080, nil, {}
+host, port, keys, options, check = '127.0.0.1', 8080, nil, {}, false
 parser = OptionParser.new do |o|
   o.banner = 'Usage: nemochonk --model FILE [--listen HOST:PORT] [options]'
   o.on('--model FILE', 'NemoChonk GGUF (required)') { |v| options[:model] = v }
@@ -20,6 +20,7 @@ parser = OptionParser.new do |o|
   o.on('--reasoning LEVEL', %w[low high max], 'for requests that do not say it, default high') { |v| options[:reasoning] = v }
   o.on('--chat-cache MIB', Integer, 'memory for chats that are not the current one, default 256') { |v| options[:chat_cache_mib] = v }
   o.on('--draft', 'guess that text repeats, and check several tokens at once') { options[:draft] = true }
+  o.on('--check', 'only say what the model would take of the GPU memory, as JSON, or why it cannot be run') { check = true }
   o.on('--api-key-file FILE', 'requires one of its keys, one per line') { |v| keys = File.readlines(v, chomp: true).map(&:strip).reject(&:empty?) }
 end
 # A web page can make its own name point to this computer. Only requests to a local name are
@@ -37,9 +38,18 @@ begin
   abort 'the API key file holds no key' if keys&.empty?
   abort 'the context size must be positive' if options[:context_size] && !options[:context_size].positive?
 
+  require 'citri/engine/nemochonk'
+  if check
+    require 'json'
+    begin
+      puts JSON.generate(Citri::Engine::NemoChonk::Service.check(options.delete(:model), **options.slice(:context_size, :draft)))
+    rescue StandardError => e
+      abort e.message.lines.first.chomp
+    end
+    exit
+  end
   require 'puma'
   require 'puma/server'
-  require 'citri/engine/nemochonk'
 
   stop = Thread::Queue.new
   %w[INT TERM].each do |signal|
@@ -74,6 +84,6 @@ begin
   service.stop_answers(short ? 'The model was stopped because the memory ran out. Close some apps, then ask again.' : 'The model was unloaded.')
   server.stop(true)
   exit!(0) # the memory goes with the process
-rescue OptionParser::ParseError, ArgumentError, SystemCallError, RuntimeError => e
+rescue OptionParser::ParseError, ArgumentError, KeyError, SystemCallError, RuntimeError => e
   abort "nemochonk: #{e.message}"
 end

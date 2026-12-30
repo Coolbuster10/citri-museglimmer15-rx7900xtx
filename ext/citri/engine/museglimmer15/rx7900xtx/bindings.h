@@ -11,6 +11,7 @@ void *citri_buffer_output(VALUE value, size_t bytes);
 void citri_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore, int *busy);
 void citri_init_compute(VALUE citri);
 void citri_init_weights(VALUE citri);
+void citri_init_template(VALUE citri);
 void citri_init_vocab(VALUE citri);
 void citri_init_vision(VALUE citri);
 const struct llama_model *citri_vocab_model(VALUE vocab);

@@ -14,3 +14,7 @@ Tested on one laptop only: Ryzen AI 9 365, Radeon 880M, 32 GB of shared memory, 
 The layers were checked against [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), whose tokenizer and GGUF reader it also uses.
 
 MIT, like the original. See [LICENSE](LICENSE).
+
+## Other files of the model
+
+`bin/nemochonk --check --model FILE --context-size N` says how much GPU memory a file would take, as JSON, or why the engine cannot run it, without loading it. The engine writes the chats itself, so it compares its text with what the file's own chat template writes for conversations of every kind, and refuses a file where they differ. How much the model thinks by default is taken from the file.

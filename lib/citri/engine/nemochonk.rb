@@ -3,7 +3,7 @@ require_relative 'museglimmer15/rx7900xtx/chat'
 require_relative 'nemochonk/model'
 require_relative 'nemochonk/session'
 require_relative 'nemochonk/sampling'
-require_relative 'nemochonk/chat'
+require_relative 'nemochonk/chat_format'
 require_relative 'nemochonk/draft'
 require_relative 'nemochonk/arguments'
 
@@ -29,20 +29,34 @@ module Citri
         end
 
         def initialize(path, context_size: 65_536, model_id: nil, reasoning: nil, chat_cache_mib: 256, draft: false)
-          @reasoning = reasoning
           @draft = draft
-          @model = Model.new(path, context_size, check: draft)
           @context_size = context_size
-          metadata = @model.gguf.metadata
+          gguf = GGUF.new(path)
+          metadata = gguf.metadata
           @model_id = model_id || metadata.fetch('general.name', File.basename(path, '.gguf'))
           @vocab = Base::Vocab.open(path)
+          format = ChatFormat.of(gguf, @vocab)
+          @reasoning = reasoning || format.default
           specials = Base::Vocab.specials(@vocab)
           @specials = specials.sort_by { |_, text, _| -text.bytesize }
           ids = specials.to_h { |id, text, _| [text, id] }
           @think, @end_think, @call, @arguments, @instruction, @end = %w[[THINK] [/THINK] [TOOL_CALLS] [ARGS] [INST] </s>].map { |name| ids.fetch(name) }
+          @model = Model.new(gguf, context_size, check: draft)
           @session = Session.new(@model, budget: chat_cache_mib << 20, room: -> { Service.available - KEEP_FREE })
           @defaults = {temperature: metadata.fetch('general.sampling.temp', 1.0), top_p: metadata.fetch('general.sampling.top_p', 1.0),
                        min_p: metadata.fetch('general.sampling.min_p', 0.0), top_k: metadata.fetch('general.sampling.top_k', 0)}
+        end
+
+        # What the model would take, without taking it. Raises for anything in the file that could not be run.
+        def self.check(path, context_size: 65_536, draft: false, **)
+          gguf = GGUF.new(path)
+          vocab = Base::Vocab.open(path)
+          ChatFormat.of(gguf, vocab)
+          work, graphs = Model.layout(gguf, context_size, check: draft)
+          File.open(path, 'rb') { |io| graphs.each { |graph| graph.check_halves(io) } }
+          {gpu_bytes: work.bytes + graphs.sum(&:bytes), bytes_per_token: Graph::CACHED}
+        ensure
+          Base::Vocab.close(vocab) if vocab
         end
 
         def close
@@ -54,7 +68,7 @@ module Citri
           {model_path: File.basename(@model.gguf.path), modalities: {vision: false, audio: false, video: false},
            chat_template: @model.gguf.metadata['tokenizer.chat_template'],
            chat_template_caps: {reasoning_effort_levels: Chat::EFFORTS},
-           default_generation_settings: {n_ctx: @context_size, params: @defaults.merge(reasoning_effort: @reasoning || 'high', seed: -1, n_predict: -1)}}
+           default_generation_settings: {n_ctx: @context_size, params: @defaults.merge(reasoning_effort: @reasoning, seed: -1, n_predict: -1)}}
         end
 
         def prepare(request)

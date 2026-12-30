@@ -14,24 +14,15 @@ module Citri
         attr_reader :graphs, :work, :position, :name, :gguf, :capacity
 
         def initialize(path, capacity, layers: nil, batches: BATCHES, check: false, tally: false, profile: false)
-          @gguf = GGUF.new(path)
+          @gguf = path.is_a?(GGUF) ? path : GGUF.new(path)
+          path = @gguf.path
           @file = File.open(path, 'rb')
           @file.advise(:random)
           @embedding = @gguf.tensors.fetch('token_embd.weight')
-          raise ArgumentError, "unsupported #{@embedding.type} embedding" unless @embedding.type == 'BF16'
           @width, @capacity, @batches = @embedding.dims.first, capacity, batches
           @life = Compute::Lifetime.new
           @position = 0
-          whole = layers.nil?
-          layers ||= (0...@gguf.metadata.fetch('nemochonk.block_count')).to_a
-          groups = Graph.split(@gguf, layers, capacity)
-          make = lambda do |work|
-            groups.each_with_index.map do |group, i|
-              Graph.new(@gguf, group, capacity, work, batches: batches, embed: whole && i.zero?, head: whole && i + 1 == groups.size, check: check, tally: tally)
-            end
-          end
-          @work = Work.fit(batches.max || 1, &make)
-          @graphs = make.(@work)
+          @work, @graphs = Model.layout(@gguf, capacity, layers: layers, batches: batches, check: check, tally: tally)
           @work.open(@life)
           @graphs.each { |g| g.open(@life, profile: profile) }
           @graphs.each do |g|
@@ -39,6 +30,22 @@ module Citri
             GC.start # the buffers, since memory is short
           end
           @name = Compute.device_name(@work.ctx).to_s
+        end
+
+        # The working data and the graphs, which take no GPU memory yet. Raises for a file that the kernels cannot read.
+        def self.layout(gguf, capacity, layers: nil, batches: BATCHES, check: false, tally: false)
+          type = gguf.tensors.fetch('token_embd.weight').type
+          raise ArgumentError, "unsupported #{type} embedding" unless type == 'BF16'
+          whole = layers.nil?
+          layers ||= (0...gguf.metadata.fetch('nemochonk.block_count') - gguf.metadata.fetch('nemochonk.nextn_predict_layers', 0)).to_a
+          groups = Graph.split(gguf, layers, capacity)
+          make = lambda do |work|
+            groups.each_with_index.map do |group, i|
+              Graph.new(gguf, group, capacity, work, batches: batches, embed: whole && i.zero?, head: whole && i + 1 == groups.size, check: check, tally: tally)
+            end
+          end
+          work = Work.fit(batches.max || 1, &make)
+          [work, make.(work)]
         end
 
         # How many of `count` waiting tokens to read at once.
